@@ -51,7 +51,7 @@ def extract_text_blocks(page):
 
     return text_blocks
 
-def extract_text_lines(page):
+def extract_text_lines(page, *, sort=True):
     """
     Extract individual text lines with bounding boxes.
 
@@ -61,7 +61,7 @@ def extract_text_lines(page):
     """
     page_dict = page.get_text(
         "dict",
-        sort=True,
+        sort=sort,
     )
 
     text_lines = []
@@ -135,6 +135,8 @@ def extract_pdf(
     compare_ocr=False,
     use_ocr_fallback=True,
     ocr_short_page_threshold=120,
+    *,
+    preserve_pdf_order=False,
 ):
     """
     Extract text and text blocks from every PDF page.
@@ -178,7 +180,7 @@ def extract_pdf(
 
             text = page.get_text(
                 "text",
-                sort=True,
+                sort=not preserve_pdf_order,
             ).strip()
 
             native_text_usable = native_text_looks_usable(text)
@@ -204,7 +206,7 @@ def extract_pdf(
 
             text_blocks = extract_text_blocks(page)
 
-            text_lines = extract_text_lines(page)
+            text_lines = extract_text_lines(page, sort=not preserve_pdf_order)
             
 
             (
@@ -230,7 +232,7 @@ def extract_pdf(
                 final_text = ocr_text
                 extraction_method = "ocr_supplement"
 
-            elif has_two_column_region:
+            elif has_two_column_region and not preserve_pdf_order:
                 final_text = layout_text
                 extraction_method = "native_layout_aware"
 
