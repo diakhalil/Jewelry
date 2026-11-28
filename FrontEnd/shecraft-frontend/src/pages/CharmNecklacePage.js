@@ -1,3 +1,4 @@
+import jewelryOptions from "../config/jewelryOptions.json";
 import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import "../styles/necklace.css";
@@ -36,7 +37,7 @@ const CHAINS = [
   { name: "Thin", img: Thin },
 ];
 
-const LENGTHS = [14, 16, 18, 20];
+const LENGTHS = jewelryOptions.necklace.lengths_inches;
 const CHARM_COLORS = ["Multicolor", "Silver", "Gold", "RoseGold"];
 
 function safeNum(n) {
@@ -347,7 +348,7 @@ export default function CharmNecklacePage() {
               marginBottom: 12,
               padding: 10,
               borderRadius: 10,
-              background: "#ffe7e7",
+              background: "var(--sc-error-surface)",
               fontWeight: 700,
             }}
           >
@@ -442,8 +443,8 @@ export default function CharmNecklacePage() {
                       flex: 0,
                       padding: "12px 16px",
                       borderRadius: 12,
-                      border: "1px solid #999",
-                      background: "#fff",
+                      border: "1px solid var(--sc-control-border)",
+                      background: "var(--sc-bg)",
                       cursor: "pointer",
                       fontWeight: 700,
                     }}

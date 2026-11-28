@@ -1,3 +1,4 @@
+import jewelryOptions from "../config/jewelryOptions.json";
 import React, { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useCart } from "../context/CartContext";
@@ -39,7 +40,7 @@ const ORDER_PAGE_ROUTE = "/orderpage";
 const BASE_PRICE_NAME_BRACELET = 35; 
 const NAME_BRACELET_DB_STYLE = "name";
 const CHAIN_DB_MAP = { Cable: "cable", Rope: "rope", Box: "box", Thin: "thin" };
-const LENGTHS = [6, 6.5, 7, 7.5];
+const LENGTHS = jewelryOptions.bracelet.lengths_inches;
 
 
 export default function BraceletsPage() {
@@ -186,7 +187,7 @@ export default function BraceletsPage() {
                 marginBottom: 12,
                 padding: 10,
                 borderRadius: 10,
-                background: "#ffe7e7",
+                background: "var(--sc-error-surface)",
                 fontWeight: 700,
               }}
             >
@@ -431,14 +432,15 @@ export default function BraceletsPage() {
   
       
         <div
+          className="sc-configurator-actions"
           style={{
             position: "sticky",
             bottom: 0,
             width: "100%",
             marginTop: 16,
             padding: "12px 16px",
-            background: "#fff",
-            borderTop: "1px solid rgba(0,0,0,0.08)",
+            background: "var(--sc-bg)",
+            borderTop: "1px solid var(--sc-border)",
             display: "flex",
             alignItems: "center",
             justifyContent: "space-between",
@@ -458,7 +460,7 @@ export default function BraceletsPage() {
   
           <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
             {addedMsg ? (
-              <span style={{ fontWeight: 800, color: "#1a7f37" }}>{addedMsg}</span>
+              <span style={{ fontWeight: 800, color: "var(--sc-success)" }}>{addedMsg}</span>
             ) : null}
   
             <button
@@ -467,8 +469,8 @@ export default function BraceletsPage() {
               style={{
                 padding: "10px 14px",
                 borderRadius: 12,
-                border: "1px solid rgba(0,0,0,0.2)",
-                background: "#fff",
+                border: "1px solid var(--sc-control-border)",
+                background: "var(--sc-bg)",
                 cursor: "pointer",
                 fontWeight: 800,
               }}
@@ -484,8 +486,8 @@ export default function BraceletsPage() {
                 padding: "10px 14px",
                 borderRadius: 12,
                 border: "none",
-                background: "#111",
-                color: "#fff",
+                background: "var(--sc-purple)",
+                color: "var(--sc-bg)",
                 cursor: "pointer",
                 fontWeight: 900,
                 opacity: isAdding ? 0.7 : 1,
@@ -498,4 +500,3 @@ export default function BraceletsPage() {
       </div>
     );
   }
-  

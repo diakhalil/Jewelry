@@ -24,6 +24,10 @@ if str(AI_SERVICE_ROOT) not in sys.path:
 RAG_ROOT = AI_SERVICE_ROOT / "src" / "rag"
 if str(RAG_ROOT) not in sys.path:
     sys.path.insert(0, str(RAG_ROOT))
+if str(RAG_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(RAG_ROOT.parent))
+
+from agents.api import create_router
 
 from src.validation.api import router as validation_router
 
@@ -287,3 +291,6 @@ def _safe_score(value):
         return round(float(value), 4)
     except (TypeError, ValueError):
         return None
+
+
+app.include_router(create_router(lambda question: chat(ChatRequest(message=question))))

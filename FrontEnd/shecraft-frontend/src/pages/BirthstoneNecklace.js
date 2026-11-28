@@ -1,3 +1,4 @@
+import jewelryOptions from "../config/jewelryOptions.json";
 // import React, { useMemo, useState, useEffect } from "react";
 
 // import { useNavigate } from "react-router-dom";
@@ -421,7 +422,7 @@ const CHAINS = [
   { name: "Thin", img: Thin },
 ];
 
-const LENGTHS = [14, 16, 18, 20];
+const LENGTHS = jewelryOptions.necklace.lengths_inches;
 
 const CUTS = [
   { key: "Round", img: CutRound },
@@ -705,7 +706,7 @@ export default function BirthstoneNecklace() {
               marginBottom: 12,
               padding: 10,
               borderRadius: 10,
-              background: "#ffe7e7",
+              background: "var(--sc-error-surface)",
               fontWeight: 700,
             }}
           >
@@ -779,7 +780,7 @@ export default function BirthstoneNecklace() {
                 {addedMsg ? (
                   <div className="nk-metaRow">
                     <span>Status</span>
-                    <strong style={{ color: "#1a7f37" }}>
+                    <strong style={{ color: "var(--sc-success)" }}>
                       {addedMsg}
                       {addedAccessoryID ? ` • ID: ${addedAccessoryID}` : ""}
                     </strong>
@@ -952,7 +953,7 @@ export default function BirthstoneNecklace() {
             </button>
 
             {!canProceed && (
-              <p className="nk-help" style={{ color: "#b00020" }}>
+              <p className="nk-help" style={{ color: "var(--sc-error)" }}>
                 Required: Month, Color, Cut, Metal, Chain, Length.
               </p>
             )}
@@ -965,8 +966,8 @@ export default function BirthstoneNecklace() {
                 marginTop: 10,
                 padding: "10px 14px",
                 borderRadius: 12,
-                border: "1px solid rgba(0,0,0,0.2)",
-                background: "#fff",
+                border: "1px solid var(--sc-control-border)",
+                background: "var(--sc-bg)",
                 cursor: "pointer",
                 fontWeight: 800,
               }}
