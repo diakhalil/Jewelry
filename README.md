@@ -161,9 +161,29 @@ http://localhost:3000
 
 ✅ Use .env.example
 
+### Optional Gemini provider
+
+A Gemini key is optional. The project generates previews through the local inventory/component fallback even without an external provider.
+
+1. Open Google AI Studio and create an API key.
+2. Create `ai-service/.env` from `ai-service/.env.example`.
+3. Set `GEMINI_API_KEY=<your-key>` and optionally `GEMINI_MODEL=gemini-3.5-flash-lite`. The service also accepts `GOOGLE_API_KEY`; a non-empty process environment setting takes precedence over `.env`, while an empty variable does not mask the file.
+4. Restart the Python service.
+5. Never paste the real key into chat, commit it, or share it in a screenshot or log.
+
+The repository ignores `.env`, `.env.*`, and `ai-service/.env` while allowing `.env.example`.
+
 ## Ask SheCraft
 
 ### Generate a ring or bracelet
+
+Start the LangGraph 3D agent in a dedicated terminal.
+
+```powershell
+Set-Location .\ai-service
+& .\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
+& .\.venv\Scripts\python.exe -m uvicorn src.agents.chatbot:app --host 127.0.0.1 --port 8002 --log-level info
+```
 
 In a **VS Code PowerShell terminal at the Jewelry repository root**, start Express or restart the existing process to load the new routes.
 
@@ -172,7 +192,7 @@ Set-Location .\BackEnd
 npm.cmd run dev
 ```
 
-In a second terminal from **Jewelry**, run `cd .\FrontEnd\shecraft-frontend` then `npm.cmd start`. Open `http://localhost:3000`, click **Ask SheCraft**, and try **Generate a gold sapphire ring** or **Make a silver bracelet**. Express generates a GLB with Blender and the chat links to a rotatable preview. Ring and bracelet generation uses Express and Blender. Knowledge questions use the Python RAG service.
+In a second terminal from **Jewelry**, run `cd .\FrontEnd\shecraft-frontend` then `npm.cmd start`. Open `http://localhost:3000`, click **Ask SheCraft**, and try **Generate a gold sapphire ring** or **Make a silver bracelet**. Express generates a GLB with Blender and the chat links to a rotatable preview. The **Jewelry guides** button connects directly to the RAG service and displays cited passages and images.
 
 Express checks the Windows Blender installation folder and the `PATH`. For a custom installation, set `$env:BLENDER_PATH` to the full path of `blender.exe` in the Express terminal before you start it. Generated previews live in the server's bounded cache for up to an hour.
 
@@ -194,10 +214,12 @@ if (-not $python) { $python = "$env:USERPROFILE\anaconda3\python.exe" }
 if (-not (Test-Path .\.venv\Scripts\python.exe)) { & $python -m venv .venv }
 & .\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
 $env:RAG_MODE = 'local'
-& .\.venv\Scripts\python.exe -m uvicorn doc_rag.api:app --app-dir src/rag --host 127.0.0.1 --port 8001 --log-level info
+& .\.venv\Scripts\python.exe -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --log-level info
 ```
 
-Keep that terminal open and ask **How do I measure my ring size?** or **What is the birthstone for May?** in Ask SheCraft. Run `Invoke-RestMethod http://127.0.0.1:8001/health` from another PowerShell terminal to see the number of indexed PDFs and the active answer mode.
+Keep that terminal open and ask **How do I measure my ring size?** or **What is the birthstone for May?** in either chat. Run `Invoke-RestMethod http://127.0.0.1:8000/health` from another PowerShell terminal to see the number of indexed PDFs and the active answer mode.
+
+The 3D agent reports provider configuration at `http://127.0.0.1:8002/health`.
 
 ### Enable the full Docker-backed RAG service
 
@@ -219,20 +241,19 @@ $python = (Get-Command python.exe -ErrorAction SilentlyContinue).Source
 if (-not $python) { $python = "$env:USERPROFILE\anaconda3\python.exe" }
 & $python -m venv .venv
 & .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-& .\.venv\Scripts\python.exe -u .\src\rag\doc_rag\pipeline.py .\rag_documents --no-images
+& .\.venv\Scripts\python.exe -u .\src\rag\scripts\pipeline.py
 ```
 
 Save your `GEMINI_API_KEY` in `ai-service/.env`. From **ai-service**, run the Python server in its own terminal and keep it open.
 
 ```powershell
-$env:RAG_TEXT_ONLY = '1'
 $env:RAG_MODE = 'server'
-& .\.venv\Scripts\python.exe -m uvicorn doc_rag.api:app --app-dir src/rag --host 127.0.0.1 --port 8001 --log-level info
+& .\.venv\Scripts\python.exe -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --log-level info
 ```
 
-From another terminal, run `Invoke-RestMethod http://127.0.0.1:8001/health` and `Invoke-RestMethod http://localhost:5000/api/chat/health`. Ask **How do I measure my ring size?** when both report ready.
+From another terminal, run `Invoke-RestMethod http://127.0.0.1:8000/health` and `Invoke-RestMethod http://localhost:5000/api/chat/health`. Ask **How do I measure my ring size?** when both report ready.
 
-If you already have the team's newer service running with `app:app --app-dir src/rag/service` on port `8000`, set `RAG_API_URL=http://127.0.0.1:8000` in `BackEnd/.env` and restart Express. The proxy accepts both versions of the Python chat API. The newer service uses its own document index.
+Express and the direct guides widget default to port `8000` for RAG. If you use a different RAG URL, set `RAG_API_URL` in `BackEnd/.env` and `REACT_APP_RAG_API_URL` in the frontend environment, then restart both.
 
 ## Standalone 3D ring demo
 
@@ -243,13 +264,13 @@ node --test .\BackEnd\test\jewelryPreview.test.js
 node .\tools\test-3d-http.cjs
 ```
 
-The HTTP test generates six Blender models, loads each through Three.js, checks materials and finite geometry, and verifies the two-worker limit with three simultaneous requests. The unit tests cover supported commands, unsupported materials and features, invalid questions, missing previews, unavailable RAG, missing Blender, and cancellation before export.
+The HTTP test generates seven Blender models, loads each through Three.js, checks materials and finite geometry, and verifies the two-worker limit with three simultaneous requests. Run it with MySQL and the 3D agent running. The unit tests cover invalid questions, missing previews, unavailable services, missing Blender, and cancellation before export.
 
 Ask SheCraft collects the item type, style, metal, gemstone, diamond color, tennis stone count, and ring size or bracelet diameter before asking for confirmation. Follow-up changes retain the other choices. Choose **Generate it** after reviewing the summary. Tennis previews support 8–32 stones, diamond colors white/pink/blue/yellow/green, and US ring sizes 3–13 in half-size increments. Sizes are preview dimensions.
 
 Run `node .\tools\test-design-conversation.cjs` from the repository root to verify a complete conversation that creates a 20-stone pink-diamond tennis ring, then revises it to 28 blue diamonds. The test loads both exported GLBs and checks the stone counts, colors, and positions.
 
-The original agent brief still requires a component manifest with attachment metadata, three registered LangChain tools, an LLM planner, Pydantic assembly validation, LangGraph shared state and supervisor/validation routing, and frontend execution logs with real agent/tool-call metadata. The current guided design conversation uses deterministic choice extraction.
+The 3D Configuration Agent now uses a LangGraph supervisor and LangChain ReAct loop. The agent decides whether to invoke component lookup, assembly planning, or PBR appearance mapping. Pydantic schemas validate candidate designs and assemblies, while the component manifest and live inventory remain the source of truth.
 
 Terminal logs contain request IDs, validation, Blender output, export size, completion, cancellation, and errors. Chat reports actual execution stages. Preview links expire after one hour or a backend restart. Remote verification requires the deployed host's URL and runtime access.
 

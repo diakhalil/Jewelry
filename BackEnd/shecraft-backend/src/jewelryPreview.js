@@ -12,34 +12,9 @@ const maxConcurrentExports = 2;
 let activeExports = 0;
 
 function detectDesign(question) {
-  const command = /^(?:please\s+)?(?:(?:can|could|would) you\s+|i (?:want|would like) you to\s+)?(?:please\s+)?(?:generate|create|design|make|build|model|render|show me)\b/i;
-  if (!command.test(question) || /\b(?:how to|how (?:can|do|should)|instructions for)\b/i.test(question)) {
-    return null;
-  }
-  const item = question.match(/\b(rings?|bracelets?|bangles?)\b/i)?.[0];
-  if (!item) return null;
-  const unsupported = question.match(/\b(?:platinum|titanium|copper|amethyst|opal|pearl|topaz|white[ -]gold)\b/i);
-  const multipleItems = /\bring\b/i.test(question) && /\b(?:bracelet|bangle)\b/i.test(question);
-  const metals = question.match(/\b(?:rose[ -]gold|silver|gold)\b/gi) || [];
-  const gems = question.match(/\b(?:sapphire|ruby|emerald|diamond)\b/gi) || [];
-  if (unsupported || multipleItems || new Set(metals.map(value => value.toLowerCase())).size > 1 ||
-      new Set(gems.map(value => value.toLowerCase())).size > 1 ||
-      /\b(?:size|diameter|engrave|engraved|engraving|halo|princess|oval|heart|carat)\b|\d/i.test(question)) {
-    const error = new Error(unsupported
-      ? `The preview generator does not support ${unsupported[0]} yet. Choose gold, silver, or rose gold, with sapphire, ruby, emerald, diamond, or no stone.`
-      : "Please request one ring or bracelet with one metal and one gemstone. Custom sizes, cuts, and engraving are not available yet.");
-    error.code = "UNSUPPORTED_DESIGN";
-    throw error;
-  }
-
-  const kind = /^ring/i.test(item) ? "ring" : "bracelet";
-  const metal = /\brose[ -]gold\b/i.test(question)
-    ? "rose-gold"
-    : /\bsilver\b/i.test(question) ? "silver" : "gold";
-  const specifiedGem = question.match(/\b(sapphire|ruby|emerald|diamond)\b/i)?.[0].toLowerCase();
-  const plain = /\b(?:plain|(?:no|without) (?:a )?(?:stones?|gems?(?:stones?)?|sapphire|ruby|emerald|diamond))\b/i.test(question);
-  const gem = plain ? "none" : specifiedGem ?? (kind === "ring" ? "sapphire" : "none");
-  return { kind, metal, gem };
+  // Structured design interpretation is owned by the 3D LangGraph agent.
+  // This compatibility export is intentionally not a keyword parser.
+  return null;
 }
 
 async function blenderExecutable() {
@@ -78,7 +53,7 @@ function previewModel(id) {
   return entry.model;
 }
 
-async function generatePreview(id, design, { signal, log, progress }) {
+async function generatePreview(id, design, { assembly, signal, log, progress }) {
   if (activeExports >= maxConcurrentExports) {
     const error = new Error("All Blender workers are busy");
     error.code = "DESIGN_BUSY";
@@ -97,9 +72,10 @@ async function generatePreview(id, design, { signal, log, progress }) {
     await exportModel(blender, [
       "--background", "--factory-startup", "--python-exit-code", "1", "--python", script,
       "--", "--kind", kind, "--metal", metal, "--gem", gem, "--output", filename,
-      "--style", design.style ?? "solitaire", "--color", design.color ?? "white",
-      "--count", String(design.count ?? 20), "--size", String(design.size ?? 7),
-      "--diameter", String(design.diameter ?? 60),
+      "--style", design.style ?? "solitaire", "--color", design.diamond_color ?? design.color ?? "white",
+      "--count", String(design.stone_count ?? design.count ?? 20),
+      "--size", String(assembly?.ring_size ?? design.ring_size ?? design.size ?? 7),
+      "--diameter", String(assembly?.bracelet_diameter_mm ?? design.bracelet_diameter_mm ?? design.diameter ?? 60),
     ], signal, log);
 
     progress("Preparing your 3D preview…");

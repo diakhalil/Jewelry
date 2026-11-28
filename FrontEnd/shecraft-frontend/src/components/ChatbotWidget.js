@@ -241,7 +241,7 @@ const ChatbotWidget = () => {
         aria-expanded={isOpen}
       >
         {isOpen ? <X size={22} /> : <MessageCircle size={23} />}
-        {!isOpen && <span>Ask SheCraft</span>}
+        {!isOpen && <span>Jewelry guides</span>}
       </button>
     </div>
   );

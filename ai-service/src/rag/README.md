@@ -58,8 +58,8 @@ VLM descriptions, and embeddings. Normal runs are incremental.
    Retrieved image files are served by `GET /api/images/{image_id}` from the
    local processed-document cache.
 
-5. Start the React frontend as usual. The chatbot button appears at the bottom
-   right of each page and calls `http://localhost:8000`. To change the URL, set
+5. Start the React frontend as usual. The **Jewelry guides** button appears at
+   the bottom right of each page and calls `http://localhost:8000`. To change the URL, set
    `REACT_APP_RAG_API_URL` in the frontend environment before starting React.
 
 The API uses Gemini Embedding 2 for query vectors, retrieves from the text and

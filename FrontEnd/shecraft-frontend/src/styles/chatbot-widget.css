@@ -1,9 +1,14 @@
 .rag-chat-root {
+  --rag-chat-bottom: calc(5.25rem + env(safe-area-inset-bottom));
   position: fixed;
   right: 24px;
-  bottom: 24px;
+  bottom: var(--rag-chat-bottom);
   z-index: 1200;
   font-family: inherit;
+}
+
+.page-container:has(.sc-configurator-actions) .rag-chat-root {
+  --rag-chat-bottom: calc(9.5rem + env(safe-area-inset-bottom));
 }
 
 .rag-chat-launcher {
@@ -32,7 +37,7 @@
   display: flex;
   flex-direction: column;
   width: min(390px, calc(100vw - 32px));
-  height: min(600px, calc(100vh - 120px));
+  height: min(600px, calc(100dvh - var(--rag-chat-bottom) - 84px));
   overflow: hidden;
   border: 1px solid #e8dfd4;
   border-radius: 18px;
@@ -103,7 +108,7 @@
 .rag-chat-footnote { padding: 0 12px 10px; color: #95887b; text-align: center; font-size: 10px; }
 
 @media (max-width: 480px) {
-  .rag-chat-root { right: 12px; bottom: 12px; }
-  .rag-chat-panel { right: 0; bottom: 64px; height: min(68vh, 570px); }
+  .rag-chat-root { right: 12px; }
+  .rag-chat-panel { bottom: 64px; }
   .rag-chat-launcher { min-height: 50px; }
 }

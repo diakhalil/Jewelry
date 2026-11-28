@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import importlib
 import logging
-import os
 import re
 from pathlib import Path
 
@@ -13,9 +12,10 @@ from qdrant_client import QdrantClient, models
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 
 
-logger = logging.getLogger("uvicorn.error.shecraft")
+logger = logging.getLogger("uvicorn.error.shecraft.rag")
 extract_pdf = importlib.import_module("scripts.2_extraction").extract_pdf
 chunk_documents = importlib.import_module("scripts.4_chunking").chunk_extracted_documents
+generation = importlib.import_module("scripts.11_generation")
 documents_dir = Path(__file__).resolve().parents[3] / "rag_documents"
 # Preserve "May" for birthstone queries. Ignore generic mentions of jewelry.
 stop_words = (ENGLISH_STOP_WORDS - {"may"}) | {"jewelry", "jewellery"}
@@ -25,7 +25,6 @@ class LocalRagService:
     """Index the repository's PDF passages in an in-process Qdrant collection."""
 
     text_collection = "shecraft_local_jewelry"
-    image_by_id: dict = {}
 
     def __init__(self):
         paths = sorted(documents_dir.rglob("*.pdf"))
@@ -70,7 +69,7 @@ class LocalRagService:
 
     @property
     def answer_mode(self) -> str:
-        return "gemini" if os.getenv("GEMINI_API_KEY") else "document-excerpts"
+        return "gemini" if generation.gemini_api_key() else "document-excerpts"
 
     @staticmethod
     def _vector(row) -> models.SparseVector:
@@ -94,7 +93,7 @@ class LocalRagService:
             excerpt = excerpt[:300].rsplit(" ", 1)[0] + "…"
         return excerpt
 
-    def ask(self, query, *, max_tokens=2048, public_base_url="", jewelry=True, request_id="-"):
+    def ask(self, query, *, top_k, request_id):
         logger.info("request=%s step=retrieval.started mode=local-qdrant", request_id)
         encoded = self.vectorizer.transform([query])
         terms = self._terms(query)
@@ -120,9 +119,9 @@ class LocalRagService:
                 if (overlap < minimum_overlap or page in seen or
                     overlap < candidates[0][0] or score < 0.65 * candidates[0][1]):
                     continue
-                sources.append(source)
+                sources.append({**source, "score": score})
                 seen.add(page)
-                if len(sources) == 3:
+                if len(sources) == min(top_k, 3):
                     break
 
         logger.info("request=%s step=retrieval.completed sources=%s", request_id, len(sources))
@@ -130,8 +129,8 @@ class LocalRagService:
             answer = "I found no close matches in the jewelry guides. Try a more specific question about sizing, gemstones, or care."
         elif self.answer_mode == "gemini":
             logger.info("request=%s step=generation.started mode=gemini", request_id)
-            generation = importlib.import_module("scripts.11_generation")
-            answer = generation.generate_answer(query, sources, max_tokens=max_tokens)
+            answer = generation.generate_answer(query, sources)
+            logger.info("request=%s step=generation.completed", request_id)
         else:
             logger.info("request=%s step=formatting.started mode=document-excerpts", request_id)
             sources = [{**source, "text": self._excerpt(source["text"], terms)} for source in sources]
@@ -142,9 +141,6 @@ class LocalRagService:
             answer = "Relevant excerpts from the jewelry guides:\n\n" + "\n\n".join(excerpts)
         return {
             "answer": answer,
-            "mode": f"local-{self.answer_mode}",
             "sources": sources,
-            "image_sources": [],
-            "cards": [],
-            "public_base_url": public_base_url,
+            "retrieval": {"text_method": "sparse_qdrant", "answer_mode": self.answer_mode},
         }

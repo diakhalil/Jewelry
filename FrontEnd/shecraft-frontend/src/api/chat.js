@@ -7,7 +7,7 @@ function chatError(message, requestId) {
   return Object.assign(new Error(message), { name: "SheCraftChatError", requestId });
 }
 
-async function readReply(response, onProgress) {
+async function readReply(response, onProgress, onTrace) {
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
   let buffer = "";
@@ -23,6 +23,7 @@ async function readReply(response, onProgress) {
         if (!line.trim()) continue;
         const event = JSON.parse(line);
         if (event.type === "progress") onProgress(event.message);
+        if (event.type === "trace") onTrace(event);
         if (event.type === "error") throw chatError(event.message, event.requestId);
         if (event.type === "result") result = event;
       }
@@ -34,7 +35,7 @@ async function readReply(response, onProgress) {
   }
 }
 
-export async function askSheCraft(question, signal, onProgress = () => {}, conversationId = null) {
+export async function askSheCraft(question, signal, onProgress = () => {}, conversationId = null, onTrace = () => {}) {
   let response;
   try {
     response = await fetch(`${apiUrl}/api/chat`, {
@@ -53,7 +54,7 @@ export async function askSheCraft(question, signal, onProgress = () => {}, conve
     throw chatError(error.message || "The jewelry assistant is temporarily unavailable.", error.requestId);
   }
   const data = response.headers.get("content-type")?.includes(streamType) && response.body
-    ? await readReply(response, onProgress)
+    ? await readReply(response, onProgress, onTrace)
     : await response.json();
   if (typeof data?.answer !== "string" || !data.answer.trim()) {
     throw chatError("The reply was interrupted. Try your question again.", data?.requestId);
@@ -64,5 +65,8 @@ export async function askSheCraft(question, signal, onProgress = () => {}, conve
     design: data.design,
     conversationId: data.conversationId,
     options: data.options,
+    assembly: data.assembly,
+    trace: data.trace,
+    toolCalls: data.toolCalls,
   };
 }

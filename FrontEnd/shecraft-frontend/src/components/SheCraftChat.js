@@ -4,12 +4,6 @@ import { Link } from "react-router-dom";
 import { askSheCraft } from "../api/chat";
 import "../styles/chat.css";
 
-const prompts = [
-  "Generate a gold sapphire ring",
-  "Make a silver bracelet",
-  "How do I measure my ring size?",
-];
-
 const timeFormat = new Intl.DateTimeFormat(undefined, {
   hour: "numeric",
   minute: "2-digit",
@@ -61,6 +55,7 @@ export default function SheCraftChat() {
   const [progress, setProgress] = useState("");
   const [failure, setFailure] = useState(null);
   const [conversationId, setConversationId] = useState(null);
+  const [executionLogs, setExecutionLogs] = useState([]);
   const isPending = Boolean(progress);
   const launcherRef = useRef(null);
   const dialogRef = useRef(null);
@@ -118,13 +113,15 @@ export default function SheCraftChat() {
     requestRef.current = request;
     setProgress("Sending your request…");
     setFailure(null);
+    setExecutionLogs([]);
     if (!retry) {
       setDraft("");
       setMessages((previous) => [...previous, { role: "user", text, time: new Date() }]);
     }
 
     try {
-      const result = await askSheCraft(text, request.signal, setProgress, conversationId);
+      const result = await askSheCraft(text, request.signal, setProgress, conversationId, (trace) =>
+        setExecutionLogs((previous) => [...previous, { ...trace, time: new Date() }]));
       if (result.conversationId !== undefined) setConversationId(result.conversationId);
       setMessages((previous) => [...previous, {
         role: "assistant",
@@ -196,20 +193,21 @@ export default function SheCraftChat() {
             <p>Generate a ring or bracelet in 3D, or ask me about gemstones, sizing, and jewelry care.</p>
           </div>
 
-          {messages.length === 0 && (
-            <div className="sc-chat-prompts" aria-label="Suggested questions">
-              {prompts.map((prompt) => (
-                <button type="button" key={prompt} onClick={() => { logRef.current.focus(); send(prompt); }}>
-                  {prompt}
-                  <ArrowUpRight size={15} aria-hidden="true" />
-                </button>
-              ))}
-            </div>
-          )}
-
           <div role="log" aria-label="Messages" className="sc-chat-messages">
             {messages.map((message, index) => <ChatMessage key={index} message={message} onPreview={closeChat} />)}
           </div>
+          {executionLogs.length > 0 && (
+            <details className="sc-chat-sources">
+              <summary>Execution trace ({executionLogs.length})</summary>
+              <ul>
+                {executionLogs.map((entry, index) => (
+                  <li key={index}>
+                    <strong>{entry.stage}</strong> — {entry.tool} — {entry.status}
+                  </li>
+                ))}
+              </ul>
+            </details>
+          )}
           {messages.at(-1)?.options?.length > 0 && (
             <div className="sc-chat-prompts" aria-label="Design choices">
               {messages.at(-1).options.map((option) => (

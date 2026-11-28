@@ -1,14 +1,17 @@
 const { randomUUID } = require("node:crypto");
 const router = require("express").Router();
-const { detectDesign, generatePreview, previewModel } = require("../jewelryPreview");
-const { interview } = require("../designConversation");
+const { generatePreview, previewModel } = require("../jewelryPreview");
+const stoneModel = require("../models/stoneModel");
+const materialModel = require("../models/materialModel");
 
-const ragBaseUrl = (process.env.RAG_API_URL || "http://127.0.0.1:8001").replace(/\/$/, "");
+const ragBaseUrl = (process.env.RAG_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
+const threeDBaseUrl = (process.env.THREE_D_AGENT_URL || "http://127.0.0.1:8002").replace(/\/$/, "");
 const streamType = "application/x-ndjson";
 const pythonRoutes = [
-  { path: "/v1/ask", body: (question) => ({ question, experience: "shecraft" }) },
   { path: "/api/chat", body: (question) => ({ message: question }) },
+  { path: "/v1/ask", body: (question) => ({ question, experience: "shecraft" }) },
 ];
+const designSessions = new Map();
 
 function log(requestId, event, details = {}) {
   console.info(JSON.stringify({ time: new Date().toISOString(), requestId, event, ...details }));
@@ -28,6 +31,7 @@ async function askRag(question, requestId, signal) {
     if (response.status !== 404 || path === pythonRoutes.at(-1).path) break;
     await response.body?.cancel();
   }
+
   if (!response.ok) {
     await response.body?.cancel();
     throw new Error(`RAG HTTP ${response.status}`);
@@ -50,15 +54,61 @@ async function askRag(question, requestId, signal) {
   };
 }
 
-router.get("/health", async (_req, res) => {
-  try {
-    const response = await fetch(`${ragBaseUrl}/health`, { signal: AbortSignal.timeout(3000) });
-    await response.body?.cancel();
-    if (response.ok) return res.json({ chat: "up", rag: "up" });
-  } catch {
-    // Keep the chat proxy health response useful when Python cannot be reached.
+async function configure3d(question, currentDesign, conversationHistory, threadId, requestId, signal) {
+  const [inventory, materials] = await Promise.all([
+    stoneModel.getAvailableStones(1),
+    materialModel.getAllMaterials(),
+  ]);
+  log(requestId, "3d.inventory_loaded", { inventoryCount: inventory.length, materialCount: materials.length });
+  const response = await fetch(`${threeDBaseUrl}/v1/3d/configure`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Request-ID": requestId },
+    signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+    body: JSON.stringify({
+      question,
+      current_design: currentDesign,
+      conversation_history: conversationHistory,
+      thread_id: threadId,
+      inventory,
+      materials,
+    }),
+  });
+  if (!response.ok) {
+    const payload = await response.json().catch(() => ({}));
+    const detail = typeof payload.detail === "string" ? payload.detail : "";
+    const error = new Error(detail || `3D agent HTTP ${response.status}`);
+    if (/No configured LLM/i.test(detail)) error.code = "LLM_UNAVAILABLE";
+    else if (response.status === 502) error.code = "3D_AGENT_UNAVAILABLE";
+    else error.code = `3D_AGENT_HTTP_${response.status}`;
+    throw error;
   }
-  return res.status(503).json({ chat: "up", rag: "unavailable" });
+  return response.json();
+}
+
+function rememberTurn(conversationId, previous, design, question, answer) {
+  const history = [
+    ...(Array.isArray(previous?.history) ? previous.history : []),
+  ];
+  history.push({ role: "user", content: question });
+  history.push({ role: "assistant", content: answer });
+  designSessions.set(conversationId, {
+    design,
+    history: history.slice(-20),
+    expires: Date.now() + 60 * 60 * 1000,
+  });
+}
+
+router.get("/health", async (_req, res) => {
+  const [rag, agent] = await Promise.all([ragBaseUrl, threeDBaseUrl].map(async (url) => {
+    try {
+      const response = await fetch(`${url}/health`, { signal: AbortSignal.timeout(3000) });
+      await response.body?.cancel();
+      return response.ok ? "up" : "unavailable";
+    } catch {
+      return "unavailable";
+    }
+  }));
+  return res.status(rag === "up" && agent === "up" ? 200 : 503).json({ chat: "up", rag, agent });
 });
 
 router.get("/models/:id", (req, res) => {
@@ -100,28 +150,75 @@ router.post("/", async (req, res) => {
     sendEvent({ type: "progress", message });
   };
 
+  let failureStep = "3d.configure";
   let design;
   try {
     log(requestId, "chat.started", { characters: question.length });
     progress("Understanding your request…");
-    const conversation = interview(question, req.body?.conversationId);
-    if (conversation && !conversation.design) {
-      log(requestId, "design.question", { conversationId: conversation.conversationId });
-      if (!stream) return res.json({ ...conversation, requestId });
-      sendEvent({ type: "result", ...conversation });
+    const conversationId = typeof req.body?.conversationId === "string" ? req.body.conversationId : randomUUID();
+    const previous = designSessions.get(conversationId);
+    const interpretation = await configure3d(
+      question,
+      previous?.design ?? null,
+      Array.isArray(previous?.history) ? previous.history : [],
+      conversationId,
+      requestId,
+      controller.signal,
+    );
+    for (const event of interpretation.trace ?? []) {
+      log(requestId, event.stage, event);
+      if (stream) sendEvent({ type: "trace", stage: event.stage, tool: event.tool, status: event.status });
+      if (event.stage === "3d.component_lookup") progress("Comparing compatible components…");
+      if (event.stage === "3d.assembly_planner") progress("Planning 3D assembly…");
+      if (event.stage === "3d.material_mapper") progress("Mapping materials and gemstone appearance…");
+    }
+    if (interpretation.route === "knowledge") {
+      failureStep = "rag";
+      progress("Retrieving jewelry knowledge…");
+      const result = interpretation.answer
+        ? { answer: interpretation.answer, sources: [] }
+        : await askRag(question, requestId, controller.signal);
+      rememberTurn(conversationId, previous, previous?.design ?? null, question, result.answer);
+      result.conversationId = conversationId;
+      log(requestId, "chat.completed", { elapsedMs: Date.now() - started, sources: result.sources.length });
+      if (!stream) return res.json({ ...result, requestId });
+      sendEvent({ type: "result", ...result });
       return res.end();
     }
-    design = conversation?.design ?? detectDesign(question);
-    if (design) log(requestId, "design.selected", design);
-    else progress("Looking up jewelry references and preparing your answer…");
-    const result = design
-      ? await generatePreview(requestId, design, {
-          signal: controller.signal,
-          log: (event, details) => log(requestId, event, details),
-          progress,
-        })
-      : await askRag(question, requestId, controller.signal);
-    if (conversation) result.conversationId = conversation.conversationId;
+    if (interpretation.route === "clarification" || !interpretation.design) {
+      const result = {
+        answer: interpretation.clarification || interpretation.answer || "Please provide the missing jewelry details.",
+        sources: [],
+        conversationId,
+        options: Array.isArray(interpretation.options) ? interpretation.options : [],
+      };
+      rememberTurn(
+        conversationId,
+        previous,
+        previous?.design ?? null,
+        question,
+        interpretation.clarification || interpretation.answer || "Please provide the missing jewelry details.",
+      );
+      log(requestId, "3d.clarification", { missingFields: interpretation.missing_fields });
+      if (!stream) return res.json({ ...result, requestId });
+      sendEvent({ type: "result", ...result });
+      return res.end();
+    }
+    design = interpretation.design;
+    failureStep = "blender";
+    log(requestId, "design.selected", design);
+    progress("Generating validated geometry…");
+    const result = await generatePreview(requestId, design, {
+      assembly: interpretation.assembly,
+      signal: controller.signal,
+      log: (event, details) => log(requestId, event, details),
+      progress,
+    });
+    result.conversationId = conversationId;
+    result.assembly = interpretation.assembly;
+    result.trace = interpretation.trace;
+    result.toolCalls = interpretation.tool_calls;
+    rememberTurn(conversationId, previous, design, question, result.answer);
     if (controller.signal.aborted) return;
     log(requestId, "chat.completed", { elapsedMs: Date.now() - started, sources: result.sources.length });
     if (!stream) return res.json({ ...result, requestId });
@@ -134,12 +231,21 @@ router.post("/", async (req, res) => {
     }
     const code = error.code ?? error.cause?.code ?? error.name;
     log(requestId, "chat.failed", {
-      step: code === "UNSUPPORTED_DESIGN" ? "design.validation" : design ? "blender" : "rag",
+      step: code === "UNSUPPORTED_DESIGN" ? "design.validation" : failureStep,
       code, elapsedMs: Date.now() - started,
       reason: error.message.split("\n")[0].slice(0, 250),
     });
     let message = "Jewelry answers are unavailable. Check that the Python RAG service and Qdrant are running.";
     if (code === "UNSUPPORTED_DESIGN") message = error.message;
+    if (code === "LLM_UNAVAILABLE") {
+      message = "The AI agent is unavailable because no LLM is configured. Set GEMINI_API_KEY or start Ollama and set OLLAMA_MODEL in ai-service/.env, then restart the Python service.";
+    }
+    if (code === "ECONNREFUSED") {
+      message = "A Python RAG or 3D chatbot service is unavailable. Check the service URLs and start both Python services.";
+    }
+    if (code === "3D_AGENT_UNAVAILABLE") {
+      message = `The 3D agent failed: ${error.message}`;
+    }
     if (design) {
       message = "The 3D preview could not be generated. Try again and check the Blender logs if it persists.";
       if (code === "ENOENT") message = "Blender could not be found. Set BLENDER_PATH in the backend and restart it.";

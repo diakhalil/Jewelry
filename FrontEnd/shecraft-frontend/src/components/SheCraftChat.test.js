@@ -40,9 +40,11 @@ test("sends a suggested question and shows an answer with sources", async () => 
   const question = "How do I measure my ring size?";
 
   expect(screen.getByRole("button", { name: "Send message" })).toBeDisabled();
-  fireEvent.click(screen.getByRole("button", { name: question }));
+  const input = screen.getByRole("textbox", { name: "Your jewelry question" });
+  fireEvent.change(input, { target: { value: question } });
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
   expect(screen.getByRole("status")).toHaveTextContent("Sending your request");
-  expect(askSheCraft).toHaveBeenCalledWith(question, expect.any(AbortSignal), expect.any(Function), null);
+  expect(askSheCraft).toHaveBeenCalledWith(question, expect.any(AbortSignal), expect.any(Function), null, expect.any(Function));
   expect(await screen.findByText("Sizing guide response [T1]")).toBeVisible();
   expect(screen.getByText("Sources (1)")).toBeVisible();
   expect(screen.getByText("T1 · Sizing guide.pdf · p. 2")).toBeInTheDocument();
@@ -99,7 +101,9 @@ test("shows a generation stage and links to the finished preview", async () => {
   });
   render(<SheCraftChat />);
   fireEvent.click(screen.getByRole("button", { name: "Ask SheCraft" }));
-  fireEvent.click(screen.getByRole("button", { name: "Make a silver bracelet" }));
+  const input = screen.getByRole("textbox", { name: "Your jewelry question" });
+  fireEvent.change(input, { target: { value: "Make a silver bracelet" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
   expect(screen.getByRole("status")).toHaveTextContent("Generating your bracelet");
   await act(async () => complete({
     answer: "Your silver bracelet is ready to preview in 3D.",
@@ -123,10 +127,12 @@ test("keeps the design conversation and sends the customer's choice", async () =
     options: ["20 stones"],
   });
   openChat();
-  fireEvent.click(screen.getByRole("button", { name: "Generate a gold sapphire ring" }));
+  const input = screen.getByRole("textbox", { name: "Your jewelry question" });
+  fireEvent.change(input, { target: { value: "Generate a gold sapphire ring" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
   fireEvent.click(await screen.findByRole("button", { name: "Pink" }));
   expect(await screen.findByText("How many stones would you like?")).toBeVisible();
   expect(askSheCraft).toHaveBeenLastCalledWith(
-    "Pink", expect.any(AbortSignal), expect.any(Function), "conversation-1"
+    "Pink", expect.any(AbortSignal), expect.any(Function), "conversation-1", expect.any(Function)
   );
 });

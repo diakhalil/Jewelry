@@ -4,6 +4,7 @@ const { once } = require("node:events");
 const { pathToFileURL } = require("node:url");
 const { resolve } = require("node:path");
 const express = require("../BackEnd/node_modules/express");
+require("../BackEnd/node_modules/dotenv").config({ path: resolve(__dirname, "../BackEnd/.env"), quiet: true });
 
 async function main() {
   const { GLTFLoader } = await import(pathToFileURL(resolve(
