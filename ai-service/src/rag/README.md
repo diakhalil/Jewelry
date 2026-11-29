@@ -49,6 +49,7 @@ VLM descriptions, and embeddings. Normal runs are incremental.
 4. Start the API from `ai-service/`:
 
    ```powershell
+   $env:RAG_MODE = 'server'
    py -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --reload
    ```
 

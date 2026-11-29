@@ -203,9 +203,11 @@ $body = @{question = 'Generate a gold sapphire ring'} | ConvertTo-Json -Compress
 $body | curl.exe -N http://localhost:5000/api/chat -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson' --data-binary '@-'
 ```
 
+The agent lives at [ai-service/src/agents/chatbot.py](ai-service/src/agents/chatbot.py). Its health endpoint is `http://127.0.0.1:8002/health`, and Express sends it requests at `/v1/3d/configure`. Follow the same request ID through `3d.requested` in Express, `supervisor.routed` and the component lookup, assembly planner, material mapper, and validation logs in Python, then `blender.started` and `blender.exported` in Express.
+
 ### Run jewelry knowledge questions locally
 
-From the **Jewelry** folder in a new PowerShell terminal, start the local knowledge service. It indexes the repository PDFs in an in-process Qdrant collection on startup. With no Gemini key, chat returns matching passages with page citations. Add `GEMINI_API_KEY` to `ai-service/.env` and restart the service to use Gemini for answers based on those passages.
+From the **Jewelry** folder in a new PowerShell terminal, start the local knowledge service. It indexes the repository PDFs in an in-process Qdrant collection on startup. Add `GEMINI_API_KEY` to `ai-service/.env` and restart the service to use Gemini for answers based on those passages. When Gemini is unavailable, local mode returns matching passages with page citations.
 
 ```powershell
 Set-Location .\ai-service
@@ -266,11 +268,15 @@ node .\tools\test-3d-http.cjs
 
 The HTTP test generates seven Blender models, loads each through Three.js, checks materials and finite geometry, and verifies the two-worker limit with three simultaneous requests. Run it with MySQL and the 3D agent running. The unit tests cover invalid questions, missing previews, unavailable services, missing Blender, and cancellation before export.
 
-Ask SheCraft collects the item type, style, metal, gemstone, diamond color, tennis stone count, and ring size or bracelet diameter before asking for confirmation. Follow-up changes retain the other choices. Choose **Generate it** after reviewing the summary. Tennis previews support 8–32 stones, diamond colors white/pink/blue/yellow/green, and US ring sizes 3–13 in half-size increments. Sizes are preview dimensions.
+To run the 3D tests in local mode with Gemini or Ollama configured, set `$env:THREE_D_LOCAL_ONLY = '1'` in the 3D agent terminal before starting it. Its health endpoint reports `llm_configured: false` in this mode.
+
+For a tennis design, Ask SheCraft collects the metal, diamond color, stone count, and ring size or bracelet diameter before asking for confirmation. Follow-up changes retain the other choices. Choose **Generate it** after reviewing the summary. Tennis previews support 8–32 stones, diamond colors white/pink/blue/yellow/green, and US ring sizes 3–13 in half-size increments. Sizes are preview dimensions.
 
 Run `node .\tools\test-design-conversation.cjs` from the repository root to verify a complete conversation that creates a 20-stone pink-diamond tennis ring, then revises it to 28 blue diamonds. The test loads both exported GLBs and checks the stone counts, colors, and positions.
 
-The 3D Configuration Agent now uses a LangGraph supervisor and LangChain ReAct loop. The agent decides whether to invoke component lookup, assembly planning, or PBR appearance mapping. Pydantic schemas validate candidate designs and assemblies, while the component manifest and live inventory remain the source of truth.
+The 3D Configuration Agent uses a LangGraph supervisor and a LangChain ReAct loop when a provider is available. The local fallback reads the same MySQL inventory and [component manifest](BackEnd/data/component_manifest.json). The planner requires approved component IDs, and Blender applies the planned materials to the generated model. Blender uses fixed geometry templates and supports a finite set of cuts, materials, and dimensions.
+
+Run `& .\ai-service\.venv\Scripts\python.exe .\ai-service\test_3d_local_fallback.py` from the repository root to test local routing, approved component selection, and rejection of unsupported dimensions.
 
 Terminal logs contain request IDs, validation, Blender output, export size, completion, cancellation, and errors. Chat reports actual execution stages. Preview links expire after one hour or a backend restart. Remote verification requires the deployed host's URL and runtime access.
 

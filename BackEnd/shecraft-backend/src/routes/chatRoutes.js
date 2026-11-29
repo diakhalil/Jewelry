@@ -56,10 +56,11 @@ async function askRag(question, requestId, signal) {
 
 async function configure3d(question, currentDesign, conversationHistory, threadId, requestId, signal) {
   const [inventory, materials] = await Promise.all([
-    stoneModel.getAvailableStones(1),
+    stoneModel.getAvailableStones(),
     materialModel.getAllMaterials(),
   ]);
   log(requestId, "3d.inventory_loaded", { inventoryCount: inventory.length, materialCount: materials.length });
+  log(requestId, "3d.requested", { path: "/v1/3d/configure" });
   const response = await fetch(`${threeDBaseUrl}/v1/3d/configure`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Request-ID": requestId },
@@ -73,6 +74,7 @@ async function configure3d(question, currentDesign, conversationHistory, threadI
       materials,
     }),
   });
+  log(requestId, "3d.responded", { status: response.status });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     const detail = typeof payload.detail === "string" ? payload.detail : "";
@@ -157,6 +159,7 @@ router.post("/", async (req, res) => {
     progress("Understanding your request…");
     const conversationId = typeof req.body?.conversationId === "string" ? req.body.conversationId : randomUUID();
     const previous = designSessions.get(conversationId);
+    progress("Checking your request with the 3D agent…");
     const interpretation = await configure3d(
       question,
       previous?.design ?? null,
@@ -195,7 +198,7 @@ router.post("/", async (req, res) => {
       rememberTurn(
         conversationId,
         previous,
-        previous?.design ?? null,
+        interpretation.draft ?? previous?.design ?? null,
         question,
         interpretation.clarification || interpretation.answer || "Please provide the missing jewelry details.",
       );
@@ -207,6 +210,7 @@ router.post("/", async (req, res) => {
     design = interpretation.design;
     failureStep = "blender";
     log(requestId, "design.selected", design);
+    log(requestId, "3d.configuration_validated", { transforms: interpretation.assembly?.transforms?.length });
     progress("Generating validated geometry…");
     const result = await generatePreview(requestId, design, {
       assembly: interpretation.assembly,
@@ -235,7 +239,9 @@ router.post("/", async (req, res) => {
       code, elapsedMs: Date.now() - started,
       reason: error.message.split("\n")[0].slice(0, 250),
     });
-    let message = "Jewelry answers are unavailable. Check that the Python RAG service and Qdrant are running.";
+    let message = failureStep === "3d.configure"
+      ? "The 3D agent could not process the request. Check its Python terminal for details."
+      : "Jewelry answers are unavailable. Check that the Python RAG service is running.";
     if (code === "UNSUPPORTED_DESIGN") message = error.message;
     if (code === "LLM_UNAVAILABLE") {
       message = "The AI agent is unavailable because no LLM is configured. Set GEMINI_API_KEY or start Ollama and set OLLAMA_MODEL in ai-service/.env, then restart the Python service.";

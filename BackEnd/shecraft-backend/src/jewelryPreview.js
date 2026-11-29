@@ -69,6 +69,12 @@ async function generatePreview(id, design, { assembly, signal, log, progress }) 
     signal.throwIfAborted();
     log("blender.started", design);
     progress(`Generating your ${kind}…`);
+    const appearance = assembly?.metal_material
+      ? ["--appearance", JSON.stringify({
+        metal_material: assembly.metal_material,
+        gemstone_material: assembly.gemstone_material,
+      })]
+      : [];
     await exportModel(blender, [
       "--background", "--factory-startup", "--python-exit-code", "1", "--python", script,
       "--", "--kind", kind, "--metal", metal, "--gem", gem, "--output", filename,
@@ -76,6 +82,7 @@ async function generatePreview(id, design, { assembly, signal, log, progress }) 
       "--count", String(design.stone_count ?? design.count ?? 20),
       "--size", String(assembly?.ring_size ?? design.ring_size ?? design.size ?? 7),
       "--diameter", String(assembly?.bracelet_diameter_mm ?? design.bracelet_diameter_mm ?? design.diameter ?? 60),
+      ...appearance,
     ], signal, log);
 
     progress("Preparing your 3D preview…");
@@ -93,7 +100,15 @@ async function generatePreview(id, design, { assembly, signal, log, progress }) 
     return {
       answer: `Your ${title} is ready to preview in 3D.`,
       sources: [],
-      design: { ...design, id, title: title.charAt(0).toUpperCase() + title.slice(1) },
+      design: {
+        ...design,
+        count: design.stone_count ?? design.count,
+        color: design.diamond_color ?? design.color,
+        size: design.ring_size ?? design.size,
+        diameter: design.bracelet_diameter_mm ?? design.diameter,
+        id,
+        title: title.charAt(0).toUpperCase() + title.slice(1),
+      },
     };
   } finally {
     try {

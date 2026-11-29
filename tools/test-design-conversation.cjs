@@ -4,6 +4,7 @@ const { pathToFileURL } = require("node:url");
 const { resolve } = require("node:path");
 const express = require("../BackEnd/node_modules/express");
 require("../BackEnd/node_modules/dotenv").config({ path: resolve(__dirname, "../BackEnd/.env"), quiet: true });
+const pool = require("../BackEnd/shecraft-backend/src/config/db");
 
 async function main() {
   const { GLTFLoader } = await import(pathToFileURL(resolve(
@@ -63,6 +64,7 @@ async function main() {
   } finally {
     server.close();
     server.closeAllConnections();
+    await pool.end();
   }
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });

@@ -89,9 +89,13 @@ def generate_answer(
     model: str = DEFAULT_LLM_MODEL,
     temperature: float = 0.2,
     max_tokens: int = 2048,
+    timeout: float | None = None,
 ) -> str:
     """Generate an answer using the retrieved Jewelry RAG context."""
-    response = get_llm_client().chat.completions.create(
+    client = get_llm_client()
+    if timeout is not None:
+        client = client.with_options(timeout=timeout, max_retries=0)
+    response = client.chat.completions.create(
         model=model,
         messages=build_rag_messages(query, contexts, image_contexts),
         temperature=temperature,

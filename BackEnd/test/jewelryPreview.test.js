@@ -41,6 +41,7 @@ test("HTTP validation, streamed errors, preview expiry, and unavailable RAG", as
   } finally {
     server.close();
     server.closeAllConnections();
+    await require("../shecraft-backend/src/config/db").end();
     if (previousRagUrl === undefined) delete process.env.RAG_API_URL;
     else process.env.RAG_API_URL = previousRagUrl;
     if (previousAgentUrl === undefined) delete process.env.THREE_D_AGENT_URL;

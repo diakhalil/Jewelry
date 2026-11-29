@@ -6,6 +6,7 @@ import math
 import os
 import re
 import uuid
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Literal
 
@@ -15,6 +16,7 @@ from pydantic import BaseModel, Field, model_validator
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 logger = logging.getLogger("uvicorn.error.shecraft.3d")
+request_log_id: ContextVar[str] = ContextVar("request_log_id", default="-")
 AI_SERVICE_ROOT = Path(__file__).resolve().parents[2]
 DOTENV_PATHS = (AI_SERVICE_ROOT / ".env", AI_SERVICE_ROOT.parent / ".env")
 for dotenv_path in DOTENV_PATHS:
@@ -89,6 +91,7 @@ Only assembly configurations derived from component-manifest evidence and invent
 Return clarification if required fields or compatible components are unavailable.
 Preserve unchanged parameters for follow-up modifications.
 The existing Blender template supports round gemstones at 5.3 mm, a 2.0 mm band width, a 2.5 mm band thickness, and four prongs. If the request requires a different value for one of these fields, ask for a supported alternative instead of claiming the preview will match.
+For tennis designs, collect the metal, diamond color, stone count, and ring size or bracelet diameter. Return clarification with draft preferences and options while collecting them. Summarize the design and ask for confirmation before generating. Follow-up edits retain the other preferences.
 With no configured LLM, this subagent uses the same live tools through the local semantic fallback. The fallback must still return real component evidence and a Pydantic-validated assembly.
 Never expose API keys or secrets in tool inputs, traces, answers, or logs.
 """
@@ -171,6 +174,8 @@ class InterpretationResult(BaseModel):
     route: Literal["knowledge", "configuration", "clarification"]
     answer: str | None = None
     design: CandidateJewelryDesign | None = None
+    draft: dict[str, Any] | None = None
+    options: list[str] = Field(default_factory=list)
     missing_fields: list[str] = Field(default_factory=list)
     clarification: str | None = None
     tool_calls: list[dict[str, Any]] = Field(default_factory=list)
@@ -191,38 +196,43 @@ def load_manifest() -> dict[str, Any]:
     return json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 
 
+def _compatible_components(design: CandidateJewelryDesign) -> list[dict[str, Any]]:
+    return [
+        component for component in load_manifest()["components"]
+        if design.kind in component["supported_kinds"]
+        and design.style in component["supported_styles"]
+        and (design.gem if component["role"] == "gemstone" else design.metal) in component["supported_materials"]
+    ]
+
+
 def lookup_components(design: dict[str, Any]) -> list[dict[str, Any]]:
-    parsed = CandidateJewelryDesign.model_validate(design)
-    manifest = load_manifest()
-    kind = parsed.kind
-    style = parsed.style
-    metal = parsed.metal
-    gem = parsed.gem
-    matches = []
-    for component in manifest["components"]:
-        if kind == "ring" and component["component_id"] == "SC-BAND-BANGLE-01":
-            continue
-        if kind == "bracelet" and component["component_id"] == "SC-BAND-RING-01":
-            continue
-        if style not in component["supported_styles"]:
-            continue
-        if metal not in component["supported_materials"] and gem not in component["supported_materials"]:
-            continue
-        matches.append(component)
+    logger.info("request=%s step=3d.component_lookup.started", request_log_id.get())
+    matches = _compatible_components(CandidateJewelryDesign.model_validate(design))
     if not matches:
         raise ValueError("No approved component supports the requested configuration")
+    logger.info("request=%s step=3d.component_lookup.completed components=%s", request_log_id.get(), len(matches))
     return matches
 
 
 def plan_assembly(design: dict[str, Any], components: list[dict[str, Any]]) -> AssemblyConfiguration:
+    logger.info("request=%s step=3d.assembly_planner.started", request_log_id.get())
     parsed = CandidateJewelryDesign.model_validate(design)
+    requested_ids = {component.get("component_id") for component in components}
+    approved = {
+        component["role"]: component["component_id"]
+        for component in _compatible_components(parsed)
+        if component["component_id"] in requested_ids
+    }
+    required_roles = {"band"} if parsed.style == "plain" else {"band", "setting", "gemstone"}
+    if missing := required_roles - approved.keys():
+        raise ValueError(f"Missing approved components for: {', '.join(sorted(missing))}")
     radius_mm = 9.5
     if parsed.kind == "ring" and parsed.ring_size is not None:
         radius_mm = (11.63 + 0.8128 * parsed.ring_size) / 2 + 1.0
     elif parsed.kind == "bracelet" and parsed.bracelet_diameter_mm is not None:
         radius_mm = parsed.bracelet_diameter_mm / 2 + 1.7
 
-    band_id = "SC-BAND-RING-01" if parsed.kind == "ring" else "SC-BAND-BANGLE-01"
+    band_id = approved["band"]
     transforms = [
         ComponentTransform(
             component_id=band_id,
@@ -236,7 +246,7 @@ def plan_assembly(design: dict[str, Any], components: list[dict[str, Any]]) -> A
         setting_offset_z = radius_mm - 9.5
         transforms.append(
             ComponentTransform(
-                component_id="SC-SETTING-PRONG-01",
+                component_id=approved["setting"],
                 position_mm=[0.0, 0.0, round(setting_offset_z, 3)],
                 rotation_deg=[0.0, 0.0, 0.0],
                 scale=[1.0, 1.0, 1.0],
@@ -245,12 +255,11 @@ def plan_assembly(design: dict[str, Any], components: list[dict[str, Any]]) -> A
             )
         )
         if parsed.style == "tennis":
-            spacing = math.tau * (radius_mm + 1.0) / parsed.stone_count
             for index in range(parsed.stone_count):
                 angle = math.tau * index / parsed.stone_count
                 transforms.append(
                     ComponentTransform(
-                        component_id="SC-GEM-ROUND-01",
+                        component_id=approved["gemstone"],
                         position_mm=[
                             round((radius_mm + 0.55) * math.cos(angle), 3),
                             round((radius_mm + 0.55) * math.sin(angle), 3),
@@ -265,15 +274,31 @@ def plan_assembly(design: dict[str, Any], components: list[dict[str, Any]]) -> A
         else:
             transforms.append(
                 ComponentTransform(
-                    component_id="SC-GEM-ROUND-01",
+                    component_id=approved["gemstone"],
                     position_mm=[0.0, 0.0, round(setting_offset_z + 12.56, 3)],
                     rotation_deg=[0.0, 0.0, 0.0],
                     scale=[parsed.gemstone_size_mm / 5.3, parsed.gemstone_size_mm / 5.3, parsed.gemstone_size_mm / 5.3],
-                    parent_id="SC-SETTING-PRONG-01",
+                    parent_id=approved["setting"],
                     attachment_point="gemstone-girdle",
                 )
             )
 
+    metal, gem = _appearance_materials(parsed)
+    assembly = AssemblyConfiguration(
+        ring_size=parsed.ring_size,
+        bracelet_diameter_mm=parsed.bracelet_diameter_mm,
+        band_width_mm=parsed.band_width_mm,
+        band_thickness_mm=parsed.band_thickness_mm,
+        gemstone_size_mm=parsed.gemstone_size_mm,
+        transforms=transforms,
+        metal_material=metal,
+        gemstone_material=gem,
+    )
+    logger.info("request=%s step=3d.assembly_planner.completed transforms=%s", request_log_id.get(), len(transforms))
+    return assembly
+
+
+def _appearance_materials(parsed: CandidateJewelryDesign) -> tuple[MaterialProperties, MaterialProperties | None]:
     metal_colors = {
         "gold": [0.83, 0.53, 0.19],
         "silver": [0.77, 0.80, 0.85],
@@ -313,16 +338,7 @@ def plan_assembly(design: dict[str, Any], components: list[dict[str, Any]]) -> A
             ior=iors[parsed.gem],
             transmission=0.25,
         )
-    return AssemblyConfiguration(
-        ring_size=parsed.ring_size,
-        bracelet_diameter_mm=parsed.bracelet_diameter_mm,
-        band_width_mm=parsed.band_width_mm,
-        band_thickness_mm=parsed.band_thickness_mm,
-        gemstone_size_mm=parsed.gemstone_size_mm,
-        transforms=transforms,
-        metal_material=metal,
-        gemstone_material=gem,
-    )
+    return metal, gem
 
 
 def plan_assembly_tool(design: dict[str, Any], components: list[dict[str, Any]]) -> dict[str, Any]:
@@ -330,11 +346,12 @@ def plan_assembly_tool(design: dict[str, Any], components: list[dict[str, Any]])
 
 
 def map_material_and_gem_appearance(design: dict[str, Any]) -> dict[str, Any]:
-    components = lookup_components(design)
-    assembly = plan_assembly(design, components)
+    logger.info("request=%s step=3d.material_mapper.started", request_log_id.get())
+    metal, gem = _appearance_materials(CandidateJewelryDesign.model_validate(design))
+    logger.info("request=%s step=3d.material_mapper.completed", request_log_id.get())
     return {
-        "metal_material": assembly.metal_material.model_dump(),
-        "gemstone_material": assembly.gemstone_material.model_dump() if assembly.gemstone_material else None,
+        "metal_material": metal.model_dump(),
+        "gemstone_material": gem.model_dump() if gem else None,
     }
 
 
@@ -350,6 +367,7 @@ class AgentState(BaseModel):
     trace: list[dict[str, Any]] = Field(default_factory=list)
     retry_count: int = 0
     llm_enabled: bool = False
+    use_local: bool = False
     supervisor_route: Literal["knowledge", "jewelry_design", "clarification"] | None = None
     supervisor_reasoning: str | None = None
 
@@ -358,6 +376,41 @@ def _state_to_dict(state: dict[str, Any] | AgentState) -> dict[str, Any]:
     if isinstance(state, AgentState):
         return state.model_dump()
     return dict(state)
+
+
+def _review_tennis_design(
+    question: str, design: dict[str, Any], previous: dict[str, Any], selected: dict[str, Any],
+) -> InterpretationResult | None:
+    sizing_field = "ring_size" if design["kind"] == "ring" else "bracelet_diameter_mm"
+    fields = (
+        ("metal", "Which metal would you like?", ["Gold", "Silver", "Rose gold"]),
+        ("diamond_color", "What color would you like the diamonds to be?", ["White", "Pink", "Blue", "Yellow", "Green"]),
+        ("stone_count", "How many stones would you like around the tennis band? Choose 8 to 32.", ["12 stones", "20 stones", "28 stones"]),
+        (sizing_field, "What US ring size should I use?" if sizing_field == "ring_size" else "What inner diameter should the bracelet have?",
+         ["US size 6", "US size 7", "US size 8"] if sizing_field == "ring_size" else ["55 mm", "60 mm", "65 mm"]),
+    )
+    draft = {**design, **{field: selected.get(field) for field, _, _ in fields}}
+    if draft["stone_count"] is not None and not 8 <= draft["stone_count"] <= 32:
+        draft["stone_count"] = None
+    if draft["ring_size"] is not None and not (3 <= draft["ring_size"] <= 13 and draft["ring_size"] * 2 % 1 == 0):
+        draft["ring_size"] = None
+    if draft["bracelet_diameter_mm"] is not None and not 50 <= draft["bracelet_diameter_mm"] <= 80:
+        draft["bracelet_diameter_mm"] = None
+    for field, prompt, options in fields:
+        if draft[field] is None:
+            return InterpretationResult(
+                route="clarification", draft=draft, missing_fields=[field], clarification=prompt, options=options,
+            )
+    if previous.get("awaiting_confirmation") and question.lower().strip(" .!?") in {"generate it", "yes", "confirm"}:
+        return None
+    sizing = f"US size {draft[sizing_field]:g}" if sizing_field == "ring_size" else f"{draft[sizing_field]:g} mm inner diameter"
+    summary = f"{draft['metal'].replace('-', ' ')} tennis {draft['kind']} with {draft['stone_count']} {draft['diamond_color']} diamonds, {sizing}"
+    return InterpretationResult(
+        route="clarification",
+        draft={**draft, "awaiting_confirmation": True},
+        clarification=f"Your design is a {summary}. Shall I generate it?",
+        options=["Generate it"],
+    )
 
 
 def _validation_route(state: dict[str, Any] | AgentState) -> str:
@@ -409,7 +462,8 @@ class ConfigurationAgent:
         self.last_request_succeeded = False
         self.provider: str | None = None
         self.model_name: str | None = None
-        self._api_key = os.getenv("GEMINI_API_KEY", "").strip()
+        local_only = os.getenv("THREE_D_LOCAL_ONLY") == "1"
+        self._api_key = "" if local_only else os.getenv("GEMINI_API_KEY", "").strip()
         try:
             if self._api_key:
                 self.provider = "gemini"
@@ -419,8 +473,10 @@ class ConfigurationAgent:
                     model=self.model_name,
                     google_api_key=self._api_key,
                     temperature=0,
+                    timeout=8,
+                    max_retries=0,
                 )
-            elif os.getenv("OLLAMA_MODEL", "").strip():
+            elif not local_only and os.getenv("OLLAMA_MODEL", "").strip():
                 self.provider = "ollama"
                 self.model_name = os.getenv("OLLAMA_MODEL", "").strip()
                 from langchain_ollama import ChatOllama
@@ -428,6 +484,7 @@ class ConfigurationAgent:
                     model=self.model_name,
                     base_url=os.getenv("OLLAMA_HOST", "http://127.0.0.1:11434"),
                     temperature=0,
+                    client_kwargs={"timeout": 8},
                 )
             else:
                 self.model = None
@@ -454,7 +511,7 @@ class ConfigurationAgent:
             "model": self.model_name,
             "initialized": bool(self.model),
             "connection": (
-                "failed" if self.last_request_error
+                "failed" if self.provider_error or self.last_request_error
                 else "verified" if self.last_request_succeeded
                 else "not_tested"
             ),
@@ -494,11 +551,9 @@ class ConfigurationAgent:
 
     def _supervisor(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
-        if self.provider_error:
-            raise RuntimeError(
-                f"Configured {self.provider} provider could not initialize: {self.provider_error}"
-            )
-        if self.model is None:
+        provider = "local" if self.model is None or state["use_local"] else self.provider
+        logger.info("request=%s step=supervisor.started provider=%s", request_log_id.get(), provider)
+        if self.model is None or state["use_local"]:
             return self._local_supervisor(state)
         structured = self.model.with_structured_output(SupervisorDecision)
         prompt = (
@@ -507,8 +562,11 @@ class ConfigurationAgent:
             + state["question"]
             + "\nCurrent design: "
             + json.dumps(state.get("current_design"))
+            + "\nRecent conversation: "
+            + json.dumps(state["conversation_history"])
         )
         decision = structured.invoke(prompt)
+        logger.info("request=%s step=supervisor.routed route=%s", request_log_id.get(), decision.route)
         trace = [{"stage": "supervisor.route", "tool": "supervisor_decision", "status": "completed", "route": decision.route}]
         result = None
         if decision.route != "jewelry_design":
@@ -541,31 +599,35 @@ class ConfigurationAgent:
         state = _state_to_dict(state)
         question = state["question"]
         knowledge_candidates = [
-            "gemstone care cleaning durability symbolism birthstone everyday wear ring sizing",
+            "gemstone care cleaning durability symbolism birthstone everyday wear measure ring size sizing",
             "jewelry care gemstone hardness setting maintenance sizing guide",
         ]
         design_candidates = [
             "generate create design make build ring bracelet jewelry model 3d",
             "change customize metal gemstone size ring size band setting",
         ]
-        knowledge_label, knowledge_score = self._nearest_text(question, knowledge_candidates)
-        design_label, design_score = self._nearest_text(question, design_candidates)
+        _, knowledge_score = self._nearest_text(question, knowledge_candidates)
+        _, design_score = self._nearest_text(question, design_candidates)
+        route = "knowledge" if knowledge_score > design_score else "jewelry_design"
+        logger.info("request=%s step=supervisor.routed route=%s", request_log_id.get(), route)
         trace = [{
             "stage": "supervisor.route",
             "tool": "local_semantic_routing",
             "status": "completed",
-            "route": "knowledge" if knowledge_score > design_score else "jewelry_design",
+            "route": route,
         }]
         return {
             **state,
             "llm_enabled": False,
-            "supervisor_route": "knowledge" if knowledge_score > design_score else "jewelry_design",
+            "supervisor_route": route,
             "supervisor_reasoning": "Routed by the local semantic evidence index.",
             "trace": trace,
+            "result": InterpretationResult(route="knowledge") if route == "knowledge" else None,
         }
 
     def _local_fallback(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
+        logger.info("request=%s step=3d.local_evidence.started", request_log_id.get())
         question = str(state["question"])
         inventory = state.get("inventory", [])
         materials = state.get("materials", [])
@@ -575,7 +637,7 @@ class ConfigurationAgent:
         kind_labels = ["ring", "bracelet"]
         kind, kind_score = self._nearest_text(question, kind_labels)
         current = dict(state.get("current_design") or {})
-        if kind_score < 0.08:
+        if kind_score == 0:
             kind = current.get("kind")
         if kind is None:
             kind = "ring"
@@ -583,39 +645,55 @@ class ConfigurationAgent:
         supported_styles = sorted({
             style
             for component in manifest["components"]
-            if (kind == "ring" and component["component_id"] != "SC-BAND-BANGLE-01")
-            or (kind == "bracelet" and component["component_id"] != "SC-BAND-RING-01")
+            if component["role"] == "band" and kind in component["supported_kinds"]
             for style in component["supported_styles"]
         })
         style_labels = {
-            "solitaire": "one center gemstone solitaire",
-            "tennis": "many stones around tennis band",
-            "plain": "plain band without stones",
+            "solitaire": "solitaire single center gemstone",
+            "tennis": "tennis eternity",
+            "plain": "plain without unadorned",
         }
         style_candidates = [style_labels.get(style, style) for style in supported_styles]
         style_label, style_score = self._nearest_text(question, style_candidates)
         style = supported_styles[style_candidates.index(style_label)] if style_label in style_candidates else current.get("style", "solitaire")
-        if style_score < 0.08:
+        if style_score == 0:
             style = current.get("style", "solitaire")
 
-        available_gems = [
-            {
-                **row,
-                "_label": " ".join(str(row.get(field, "")) for field in ("gem", "cut", "color", "purity")),
-            }
+        supported_gems = {
+            material for component in manifest["components"] if component["role"] == "gemstone"
+            for material in component["supported_materials"]
+        }
+        available_gems = {
+            str(row["gem"]).casefold()
             for row in inventory
             if int(row.get("qty", 0) or 0) > 0
-            and str(row.get("gem", "")).casefold() in {"diamond", "sapphire", "ruby", "emerald"}
-        ]
-        gem_labels = [row["_label"] for row in available_gems]
-        gem_label, gem_score = self._nearest_text(question, gem_labels)
-        gem_row = next((row for row in available_gems if row["_label"] == gem_label), None)
+            and str(row.get("gem", "")).casefold() in supported_gems
+        }
+        gem_label, gem_score = self._nearest_text(question, sorted(supported_gems))
         gem = current.get("gem")
-        if gem_row is not None and gem_score >= 0.10:
-            gem = str(gem_row["gem"]).casefold()
-        gem = gem or (str(gem_row["gem"]).casefold() if gem_row else "none")
+        if gem_score > 0:
+            if gem_label not in available_gems:
+                return {
+                    **state, "result": InterpretationResult(
+                        route="clarification",
+                        clarification=f"{gem_label.capitalize()} is unavailable in the current inventory.",
+                        missing_fields=["available_gemstone"],
+                    ),
+                }
+            gem = gem_label
+        gem = gem or "none"
+        if style == "tennis":
+            if "diamond" not in available_gems:
+                return {
+                    **state, "result": InterpretationResult(
+                        route="clarification", clarification="A tennis preview requires available diamond inventory.",
+                    ),
+                }
+            gem = "diamond"
         if style == "plain":
             gem = "none"
+        elif style == "solitaire" and gem == "none":
+            style = "plain"
 
         metal_labels = [
             " ".join(str(row.get(field, "")) for field in ("metal", "materialID"))
@@ -625,22 +703,30 @@ class ConfigurationAgent:
         metal_label, metal_score = self._nearest_text(question, metal_labels)
         metal_text = metal_label or ""
         metal = current.get("metal")
-        if metal_score >= 0.10:
+        if metal_score > 0:
             if "rose" in metal_text.casefold():
                 metal = "rose-gold"
             elif "silver" in metal_text.casefold():
                 metal = "silver"
             elif "gold" in metal_text.casefold():
                 metal = "gold"
+        selected_metal = metal
         metal = metal or "gold"
 
         size_match = re.search(r"\bus\s*(?:ring\s*)?size\s*(\d+(?:\.\d+)?)", question, re.I)
-        ring_size = float(size_match.group(1)) if size_match else current.get("ring_size", 7.0)
+        ring_size = float(size_match.group(1)) if size_match else current.get("ring_size")
         diameter_match = re.search(r"(?:diameter|inner diameter)[^\d]*(\d+(?:\.\d+)?)\s*mm", question, re.I)
-        bracelet_diameter = float(diameter_match.group(1)) if diameter_match else current.get("bracelet_diameter_mm", 60.0)
+        diameter_match = diameter_match or re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*mm\s*", question, re.I)
+        bracelet_diameter = float(diameter_match.group(1)) if diameter_match else current.get("bracelet_diameter_mm")
 
         count_match = re.search(r"(\d+)\s*(?:stones|diamonds|gems)", question, re.I)
-        stone_count = int(count_match.group(1)) if count_match else current.get("stone_count", 20 if style == "tennis" else 1)
+        stone_count = int(count_match.group(1)) if count_match else current.get("stone_count")
+        if style == "tennis" and not count_match and re.search(r"\bmore\s+(?:stones|diamonds|gems)\b", question, re.I):
+            stone_count = None
+        color_match = re.search(r"(?<!rose )\b(white|pink|blue|yellow|green)\b(?!\s+gold)", question, re.I)
+        color = color_match.group(1).lower() if color_match else current.get("diamond_color")
+        if style == "tennis" and not color_match and re.search(r"\b(?:change|different)\b.*\bcolou?r\b", question, re.I):
+            color = None
 
         shape = current.get("gemstone_shape", "round")
         cut_labels = sorted({
@@ -653,7 +739,7 @@ class ConfigurationAgent:
             shape = cut_label.casefold()
 
         gem_size_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:mm|millimeter|millimetre)", question, re.I)
-        gemstone_size = float(gem_size_match.group(1)) if gem_size_match else current.get("gemstone_size_mm", 5.3)
+        gemstone_size = float(gem_size_match.group(1)) if gem_size_match and not diameter_match else current.get("gemstone_size_mm", 5.3)
 
         design = {
             "kind": kind,
@@ -665,11 +751,23 @@ class ConfigurationAgent:
             "band_width_mm": current.get("band_width_mm", 2.0),
             "band_thickness_mm": current.get("band_thickness_mm", 2.5),
             "prong_count": current.get("prong_count", 4),
-            "stone_count": stone_count,
-            "diamond_color": current.get("diamond_color", "white"),
-            "ring_size": ring_size if kind == "ring" else None,
-            "bracelet_diameter_mm": bracelet_diameter if kind == "bracelet" else None,
+            "stone_count": stone_count if style == "tennis" else 1,
+            "diamond_color": color or "white",
+            "ring_size": (ring_size or 7.0) if kind == "ring" else None,
+            "bracelet_diameter_mm": (bracelet_diameter or 60.0) if kind == "bracelet" else None,
         }
+
+        if style == "tennis":
+            review = _review_tennis_design(question, design, current, {
+                "metal": selected_metal, "stone_count": stone_count, "diamond_color": color,
+                "ring_size": ring_size, "bracelet_diameter_mm": bracelet_diameter,
+            })
+            if review is not None:
+                logger.info(
+                    "request=%s step=3d.clarification fields=%s",
+                    request_log_id.get(), review.missing_fields or ["confirmation"],
+                )
+                return {**state, "result": review}
 
         trace.append({
             "stage": "3d.local_evidence",
@@ -682,7 +780,7 @@ class ConfigurationAgent:
         })
         try:
             components = self.component_lookup_tool.invoke({"design": design})
-            trace.append({"stage": "3d.component_lookup", "tool": "component_library_lookup", "status": "completed", "component_count": len(components)})
+            trace.append({"stage": "3d.component_lookup", "tool": self.component_lookup_tool.name, "status": "completed", "component_count": len(components)})
         except Exception as exc:
             return {
                 **state,
@@ -718,6 +816,7 @@ class ConfigurationAgent:
 
     def _react(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
+        logger.info("request=%s step=3d.react.started provider=%s", request_log_id.get(), self.provider)
         if self.model is None:
             raise RuntimeError("No configured LLM: set GEMINI_API_KEY or OLLAMA_MODEL")
         from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -731,6 +830,7 @@ class ConfigurationAgent:
         evidence_prompt = (
             f"Customer request: {state['question']}\n"
             f"Current design: {json.dumps(state.get('current_design'))}\n"
+            f"Recent conversation: {json.dumps(state['conversation_history'])}\n"
             f"Available inventory: {json.dumps(state.get('inventory', [])[:200])}\n"
             f"Available materials: {json.dumps(state.get('materials', [])[:100])}\n"
             f"Approved component manifest: {json.dumps(load_manifest())}\n"
@@ -799,6 +899,7 @@ class ConfigurationAgent:
 
     def _validate(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
+        logger.info("request=%s step=3d.validation.started", request_log_id.get())
         result = (
             InterpretationResult.model_validate(state["result"])
             if isinstance(state.get("result"), dict)
@@ -807,6 +908,19 @@ class ConfigurationAgent:
         retry_count = int(state.get("retry_count", 0))
         if result.route == "configuration" and result.design is not None:
             design = result.design
+            if design.gem != "none":
+                quantity = sum(
+                    max(0, int(row.get("qty") or 0)) for row in state["inventory"]
+                    if str(row.get("gem", "")).casefold() == design.gem
+                )
+                if quantity < design.stone_count:
+                    result = result.model_copy(update={
+                        "route": "clarification",
+                        "clarification": f"The current inventory has {quantity} {design.gem} stones. Choose a smaller count or a different gemstone.",
+                        "missing_fields": ["stone_inventory"],
+                    })
+                    logger.info("request=%s step=3d.validation.completed outcome=insufficient_inventory", request_log_id.get())
+                    return {**state, "result": result, "assembly": None, "retry_count": retry_count + 1}
             unsupported = (
                 design.gemstone_shape != "round"
                 or design.gemstone_size_mm != 5.3
@@ -823,6 +937,7 @@ class ConfigurationAgent:
                     ),
                     "missing_fields": ["supported_template_dimensions"],
                 })
+                logger.info("request=%s step=3d.validation.completed outcome=unsupported_dimensions", request_log_id.get())
                 return {**state, "result": result, "assembly": None, "retry_count": retry_count + 1}
         if result.route == "configuration" and result.design is not None and state.get("assembly") is None:
             result = result.model_copy(update={
@@ -830,7 +945,9 @@ class ConfigurationAgent:
                 "clarification": "A compatible 3D assembly could not be planned from the approved components.",
                 "missing_fields": ["assembly_configuration"],
             })
+            logger.info("request=%s step=3d.validation.completed outcome=missing_assembly", request_log_id.get())
             return {**state, "result": result, "retry_count": retry_count + 1}
+        logger.info("request=%s step=3d.validation.completed outcome=%s", request_log_id.get(), result.route)
         return {**state, "result": result, "retry_count": retry_count}
 
     def invoke(
@@ -844,31 +961,36 @@ class ConfigurationAgent:
     ) -> dict[str, Any]:
         self.last_request_succeeded = False
         self.last_request_error = None
+        inputs = {
+            "thread_id": thread_id,
+            "conversation_history": conversation_history or [],
+            "question": question,
+            "current_design": current_design,
+            "inventory": inventory,
+            "materials": materials,
+            "result": None,
+            "assembly": None,
+            "retry_count": 0,
+            "use_local": False,
+        }
+        config = {"configurable": {"thread_id": thread_id}}
         try:
-            result = self._graph.invoke({
-                "thread_id": thread_id,
-                "conversation_history": conversation_history or [],
-                "question": question,
-                "current_design": current_design,
-                "inventory": inventory,
-                "materials": materials,
-            }, config={"configurable": {"thread_id": thread_id}})
+            result = self._graph.invoke(inputs, config=config)
             if self.model is not None:
                 self.last_request_succeeded = True
             return result
         except Exception as exc:
-            if self.provider:
+            if self.model is not None:
                 self.last_request_error = _sanitized_provider_error(exc, self._api_key)
                 logger.error(
-                    "%s request failed for model=%s (%s): %s",
+                    "request=%s step=3d.provider_fallback provider=%s model=%s reason=%s detail=%s",
+                    request_log_id.get(),
                     self.provider,
                     self.model_name,
                     type(exc).__name__,
                     self.last_request_error,
                 )
-                raise RuntimeError(
-                    f"{self.provider} request failed ({type(exc).__name__}): {self.last_request_error}"
-                ) from exc
+                return self._graph.invoke({**inputs, "use_local": True}, config=config)
             raise
 
 
@@ -906,6 +1028,7 @@ def configure_3d(
         request_id = str(uuid.UUID(x_request_id)) if x_request_id else str(uuid.uuid4())
     except ValueError:
         request_id = str(uuid.uuid4())
+    request_token = request_log_id.set(request_id)
     logger.info("request=%s step=3d.started", request_id)
     try:
         result = _get_configuration_agent().invoke(
@@ -945,3 +1068,5 @@ def configure_3d(
         )
         logger.error("request=%s step=3d.failed reason=%s detail=%s", request_id, type(exc).__name__, safe_error)
         raise HTTPException(status_code=502, detail=safe_error) from exc
+    finally:
+        request_log_id.reset(request_token)

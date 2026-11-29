@@ -1,6 +1,7 @@
 """Generate the SheCraft demo ring or a configured jewelry preview."""
 
 import argparse
+import json
 import math
 import sys
 from pathlib import Path
@@ -174,6 +175,7 @@ def main():
     parser.add_argument("--count", type=int, default=20)
     parser.add_argument("--size", type=float)
     parser.add_argument("--diameter", type=float, default=60)
+    parser.add_argument("--appearance", type=json.loads)
     args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
     if args.style == "tennis" and not 8 <= args.count <= 32:
         parser.error("Tennis stone count must be 8–32.")
@@ -188,7 +190,12 @@ def main():
     bpy.context.scene.unit_settings.length_unit = "MILLIMETERS"
 
     metal_name, color = METALS[args.metal]
-    metal = pbr_material(metal_name, color, metallic=1.0, roughness=0.22, ior=1.5)
+    if args.appearance:
+        metal = pbr_material(**args.appearance["metal_material"])
+        metal_name = metal.name
+        print("Applying materials from the validated assembly plan", flush=True)
+    else:
+        metal = pbr_material(metal_name, color, metallic=1.0, roughness=0.22, ior=1.5)
     print(f"Building {args.kind} mesh and assigning {metal_name}", flush=True)
     if args.kind == "ring":
         radius = 9.5 if args.size is None else (11.63 + 0.8128 * args.size) / 2 + 1
@@ -203,9 +210,12 @@ def main():
         color, ior = GEMS[gem]
         if gem == "diamond":
             color = DIAMOND_COLORS[args.color]
-        stone = pbr_material(
-            gem.capitalize(), color, metallic=0, roughness=0.14, ior=ior, transmission=0.25
-        )
+        if args.appearance:
+            stone = pbr_material(**args.appearance["gemstone_material"])
+        else:
+            stone = pbr_material(
+                gem.capitalize(), color, metallic=0, roughness=0.14, ior=ior, transmission=0.25
+            )
         print(f"Mounting the {gem} in a four-prong setting", flush=True)
         create_torus("Gallery rail", 2.35, 0.35, 0.30, metal, height=11.8)
         for index, (x, y) in enumerate(((1, 1), (-1, 1), (-1, -1), (1, -1)), start=1):

@@ -5,6 +5,7 @@ const { pathToFileURL } = require("node:url");
 const { resolve } = require("node:path");
 const express = require("../BackEnd/node_modules/express");
 require("../BackEnd/node_modules/dotenv").config({ path: resolve(__dirname, "../BackEnd/.env"), quiet: true });
+const pool = require("../BackEnd/shecraft-backend/src/config/db");
 
 async function main() {
   const { GLTFLoader } = await import(pathToFileURL(resolve(
@@ -50,6 +51,8 @@ async function main() {
       assert.equal(result.type, "result", JSON.stringify(result));
       assert(events.some(event => event.message?.startsWith("Generating your")));
       assert(result.requestId);
+      assert(events.some(event => event.type === "trace" && event.stage === "supervisor.route"));
+      assert(events.filter(event => event.type === "trace").every(event => event.requestId));
       const response = await fetch(base + "/models/" + result.design.id);
       assert.equal(response.status, 200);
       const buffer = await response.arrayBuffer();
@@ -77,6 +80,7 @@ async function main() {
   } finally {
     server.close();
     server.closeAllConnections();
+    await pool.end();
   }
 }
 

@@ -8,6 +8,7 @@ import re
 from pathlib import Path
 
 import numpy as np
+from openai import APIError
 from qdrant_client import QdrantClient, models
 from sklearn.feature_extraction.text import ENGLISH_STOP_WORDS, TfidfVectorizer
 
@@ -125,22 +126,28 @@ class LocalRagService:
                     break
 
         logger.info("request=%s step=retrieval.completed sources=%s", request_id, len(sources))
+        mode = self.answer_mode
         if not sources:
             answer = "I found no close matches in the jewelry guides. Try a more specific question about sizing, gemstones, or care."
-        elif self.answer_mode == "gemini":
-            logger.info("request=%s step=generation.started mode=gemini", request_id)
-            answer = generation.generate_answer(query, sources)
-            logger.info("request=%s step=generation.completed", request_id)
         else:
-            logger.info("request=%s step=formatting.started mode=document-excerpts", request_id)
-            sources = [{**source, "text": self._excerpt(source["text"], terms)} for source in sources]
-            excerpts = [
-                f"{source['text']} [T{index}]"
-                for index, source in enumerate(sources, start=1)
-            ]
-            answer = "Relevant excerpts from the jewelry guides:\n\n" + "\n\n".join(excerpts)
+            if mode == "gemini":
+                logger.info("request=%s step=generation.started mode=gemini", request_id)
+                try:
+                    answer = generation.generate_answer(query, sources, timeout=8)
+                    logger.info("request=%s step=generation.completed", request_id)
+                except APIError as exc:
+                    mode = "document-excerpts"
+                    logger.warning(
+                        "request=%s step=generation.fallback reason=%s upstream_status=%s",
+                        request_id, type(exc).__name__, getattr(exc, "status_code", None),
+                    )
+            if mode == "document-excerpts":
+                logger.info("request=%s step=formatting.started mode=document-excerpts", request_id)
+                sources = [{**source, "text": self._excerpt(source["text"], terms)} for source in sources]
+                excerpts = [f"{source['text']} [T{index}]" for index, source in enumerate(sources, start=1)]
+                answer = "Relevant excerpts from the jewelry guides:\n\n" + "\n\n".join(excerpts)
         return {
             "answer": answer,
             "sources": sources,
-            "retrieval": {"text_method": "sparse_qdrant", "answer_mode": self.answer_mode},
+            "retrieval": {"text_method": "sparse_qdrant", "answer_mode": mode},
         }
