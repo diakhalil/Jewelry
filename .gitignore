@@ -23,6 +23,7 @@ BackEnd\.env
 
 # Runtime files and package-manager logs
 *.log
+/ai-service/logs/
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
@@ -49,6 +50,8 @@ Thumbs.db
 Desktop.ini
 
 # Local temporary files
+.venv/
+/ai-service/src/data/
 tmp/
 temp/
 *.tmp

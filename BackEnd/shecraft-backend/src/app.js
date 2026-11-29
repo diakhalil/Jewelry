@@ -13,6 +13,7 @@ const designerRoutes = require("./routes/designerRoutes");
 const charmRoutes = require("./routes/charmRoutes");
 const materialRoutes = require("./routes/materialRoutes");
 const stoneRoutes = require("./routes/stoneRoutes");
+const chatRoutes = require("./routes/chatRoutes");
 const { requestLogger } = require("./middleware");
 const pool = require("./config/db");
 
@@ -20,7 +21,8 @@ const app = express(); // ✅ CREATE APP FIRST
 
 // ---------- GLOBAL MIDDLEWARE ----------
 app.use(cors({
-  origin: "http://localhost:3000",   // frontend port
+  origin: (process.env.FRONTEND_ORIGINS || "http://localhost:3000,http://127.0.0.1:3000")
+    .split(",").map((origin) => origin.trim()).filter(Boolean),
   methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
   allowedHeaders: ["Content-Type", "Authorization"],
   credentials: true
@@ -47,6 +49,7 @@ app.use("/api/designers", designerRoutes);
 app.use("/api/charms", charmRoutes);
 app.use("/api/materials", materialRoutes);
 app.use("/api/stones", stoneRoutes);
+app.use("/api/chat", chatRoutes);
 app.use("/api/accessory-instance", require("./routes/accessoryInstanceRoutes"));
 
 // ---------- HEALTH ----------

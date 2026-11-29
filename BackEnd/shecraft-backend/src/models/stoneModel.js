@@ -73,8 +73,8 @@ async function updateStoneQty(stoneID, newQty) {
 }
 // models/stoneModel.js
 async function getStonesByHexColor(hex) {
-  const [rows] = await db.execute(
-    `SELECT  FROM STONE WHERE colorHex = ? AND qty > 0`,
+  const [rows] = await pool.query(
+    `${BASE_SELECT} WHERE colorHex = ? AND qty > 0`,
     [hex]
   );
   return rows;

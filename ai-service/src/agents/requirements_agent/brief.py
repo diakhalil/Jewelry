@@ -10,7 +10,7 @@ from pydantic import BaseModel, Field, model_validator
 
 from .birthstones import available_values, load_birthstones
 
-OPTIONS_FILE = (Path(__file__).resolve().parents[3] / "FrontEnd" / "shecraft-frontend"
+OPTIONS_FILE = (Path(__file__).resolve().parents[4] / "FrontEnd" / "shecraft-frontend"
                 / "src" / "config" / "jewelryOptions.json")
 OPTIONS = json.loads(OPTIONS_FILE.read_text(encoding="utf-8"))
 STYLE_FIELDS = {"name": {"personalization", "lettering_style"}, "charm": {"charm", "charm_color", "charm_text", "earring_shape"},

@@ -488,4 +488,3 @@ def index_image_stage1(
         collection_name=collection_name,
         batch_size=batch_size,
     )
-    

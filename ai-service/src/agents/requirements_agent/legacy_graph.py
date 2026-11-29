@@ -1,4 +1,4 @@
-"""The shared supervisor graph. Only model-issued tool calls dispatch specialists or checks."""
+"""Legacy combined requirements-and-guides graph kept for the standalone chat endpoint."""
 
 import logging
 import os
@@ -14,6 +14,8 @@ from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field, ValidationError
 
+from ..shared.logging import invoke_tool_logged, log_node
+from ..shared.react import agent_callbacks
 from .brief import Brief, RequirementsUpdate, apply_update, menu_update
 from .prompts import REQUIREMENTS, STRUCTURE, SUPERVISOR
 from .tools import REQUIREMENTS_TOOLS
@@ -50,10 +52,13 @@ def activity(message: str):
 
 def trace(message):
     if os.getenv("SHECRAFT_AGENT_TRACE", "").lower() in {"1", "true"}:
-        # Log public text/tool messages, excluding model thought blocks and opaque signatures.
-        content = message.text
-        logger.info("%s %s %s", type(message).__name__, content,
-                    getattr(message, "tool_calls", "") or getattr(message, "tool_call_id", ""))
+        # Keep tracing useful without writing customer text or tool payloads to logs.
+        calls = getattr(message, "tool_calls", []) or []
+        names = ",".join(call.get("name", "unknown") for call in calls)
+        logger.info(
+            "event=message.observed type=%s characters=%s tool_names=%s",
+            type(message).__name__, len(getattr(message, "text", "") or ""), names,
+        )
 
 
 def text_message(content):
@@ -70,9 +75,15 @@ def build_graph(knowledge: Callable[[str], dict], model=None):
             timeout=45, max_retries=2,
             rate_limiter=InMemoryRateLimiter(requests_per_second=0.2, max_bucket_size=1),
         )
-    supervisor = model.bind_tools([DelegateRequirements, ConsultGuides])
-    specialist = model.bind_tools(REQUIREMENTS_TOOLS)
-    structure = model.with_structured_output(RequirementsUpdate, method="json_schema")
+    supervisor = model.bind_tools([DelegateRequirements, ConsultGuides]).with_config(
+        {"callbacks": agent_callbacks("legacy_supervisor")}
+    )
+    specialist = model.bind_tools(REQUIREMENTS_TOOLS).with_config(
+        {"callbacks": agent_callbacks("legacy_requirements")}
+    )
+    structure = model.with_structured_output(RequirementsUpdate, method="json_schema").with_config(
+        {"callbacks": agent_callbacks("legacy_requirements_output")}
+    )
     tools = {tool.name: tool for tool in REQUIREMENTS_TOOLS}
     progress = {
         "check_required_fields": "Checking which design details are still needed…",
@@ -136,7 +147,7 @@ def build_graph(knowledge: Callable[[str], dict], model=None):
             else:
                 activity(progress[tool.name])
                 try:
-                    msg = tool.invoke(call)
+                    msg = invoke_tool_logged(tool, call, agent="requirements_legacy")
                 except ValidationError:
                     msg = ToolMessage(content="Invalid tool arguments. Check the tool schema and correct the input.",
                                       name=tool.name, tool_call_id=call["id"], status="error")
@@ -151,8 +162,12 @@ def build_graph(knowledge: Callable[[str], dict], model=None):
                                    HumanMessage(content="Extract the update from the customer's exact message:\n" + state.message)])
         brief, reply = apply_update(state.draft, update, state.message)
         if os.getenv("SHECRAFT_AGENT_TRACE", "").lower() in {"1", "true"}:
-            logger.info("RequirementsUpdate %s", update.model_dump_json())
-            logger.info("Brief %s", brief.model_dump_json())
+            logger.info(
+                "event=requirements.updated fields=%s status=%s preference_count=%s",
+                ",".join(sorted({item.field for item in update.replacements})),
+                brief.status,
+                len(brief.preferences),
+            )
         return observation(state, reply, draft=brief.model_dump(), answer=reply)
 
     def consult(state: Conversation):
@@ -190,7 +205,7 @@ def build_graph(knowledge: Callable[[str], dict], model=None):
     for name, node in (("begin", begin), ("supervisor", coordinate),
                        ("customer_requirements", requirements), ("requirements_tools", run_tools),
                        ("requirements_output", save_requirements), ("gemstone_knowledge", consult), ("finish", finish)):
-        graph.add_node(name, node)
+        graph.add_node(name, log_node(name, node))
     graph.add_edge(START, "begin")
     graph.add_conditional_edges("begin", lambda state: "finish" if state.answer else "supervisor", ["finish", "supervisor"])
     graph.add_conditional_edges("supervisor", route)

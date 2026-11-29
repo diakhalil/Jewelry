@@ -12,10 +12,10 @@ from fastapi.testclient import TestClient
 from langchain_core.messages import AIMessage, ToolMessage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from agents.api import create_router
-from agents.brief import Brief, Preference, RequirementsUpdate, apply_update, inconsistencies
-from agents.graph import build_graph
-from agents.tools import lookup_supported_options
+from agents.requirements_agent.api import create_router
+from agents.requirements_agent.brief import Brief, Preference, RequirementsUpdate, apply_update, inconsistencies
+from agents.requirements_agent.legacy_graph import build_graph
+from agents.requirements_agent.tools import lookup_supported_options
 
 
 def call(name, args):
@@ -33,7 +33,7 @@ def update(*choices, question=None, reply="Saved your preferences.", **kwargs):
 
 class RequirementsTests(unittest.TestCase):
     def setUp(self):
-        catalog = patch("agents.brief.load_birthstones", return_value=[
+        catalog = patch("agents.requirements_agent.brief.load_birthstones", return_value=[
             ("February", "Amethyst Purple", "Round"), ("February", "Amethyst Purple", "Oval"),
             ("March", "Aquamarine Blue", "Pear"),
         ])
@@ -213,7 +213,7 @@ class RequirementsTests(unittest.TestCase):
 
     def test_catalog_unavailable_is_explicit(self):
         import httpx
-        with patch("agents.tools.httpx.get", side_effect=httpx.ConnectError("offline")):
+        with patch("agents.requirements_agent.tools.httpx.get", side_effect=httpx.ConnectError("offline")):
             result = lookup_supported_options.invoke({"catalog": "materials", "jewelry_type": "ring"})
         self.assertFalse(result["available"])
 
@@ -259,7 +259,7 @@ class RequirementsTests(unittest.TestCase):
     def test_charm_tool_uses_catalog_labels(self):
         response = Mock()
         response.json.return_value = [{"design": "shapes"}, {"design": "letter cursive"}]
-        with patch("agents.tools.httpx.get", return_value=response) as get:
+        with patch("agents.requirements_agent.tools.httpx.get", return_value=response) as get:
             result = lookup_supported_options.invoke({"catalog": "charms", "jewelry_type": "necklace"})
         self.assertTrue(get.call_args.args[0].endswith("/api/charms"))
         self.assertEqual(result["catalog"], ["letter cursive", "shapes"])

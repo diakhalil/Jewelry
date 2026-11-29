@@ -49,17 +49,21 @@ VLM descriptions, and embeddings. Normal runs are incremental.
 4. Start the API from `ai-service/`:
 
    ```powershell
+   $env:RAG_MODE = 'server'
    py -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --reload
    ```
 
    `GET http://localhost:8000/health` reports service and collection status;
-   `POST http://localhost:8000/api/chat` accepts `{"message":"..."}` and
-   returns a generated answer with retrieved text and image-description sources.
+   `POST http://localhost:8000/api/chat` accepts `{"message":"...","response_mode":"text"}`;
+   `response_mode` can be `text`, `image`, or `both`. The API returns a generated
+   answer with matching text and/or image-description sources.
+   The mode defaults to `both`. Image retrieval requires server mode and the Qdrant
+   image collection; local mode supports text, and degrades `both` to text with a note.
    Retrieved image files are served by `GET /api/images/{image_id}` from the
    local processed-document cache.
 
-5. Start the React frontend as usual. The chatbot button appears at the bottom
-   right of each page and calls `http://localhost:8000`. To change the URL, set
+5. Start the React frontend as usual. The **Jewelry guides** button appears at
+   the bottom right of each page and calls `http://localhost:8000`. To change the URL, set
    `REACT_APP_RAG_API_URL` in the frontend environment before starting React.
 
 The API uses Gemini Embedding 2 for query vectors, retrieves from the text and
@@ -106,7 +110,7 @@ Run the offline regression tests from `ai-service`:
 
 ### Connecting a teammate’s agent
 
-The handoff is the Pydantic `Brief` in [brief.py](../agents/brief.py). Within a
+The handoff is the Pydantic `Brief` in [requirements_agent/brief.py](../agents/requirements_agent/brief.py). Within a
 turn, read `state.draft` to see edits already applied by Customer Requirements.
 At the end of a successful turn, `finish` publishes that draft as `state.brief`.
 The HTTP client receives the same object under `brief` in the final result event.
