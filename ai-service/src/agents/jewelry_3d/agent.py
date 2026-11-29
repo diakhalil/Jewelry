@@ -13,11 +13,15 @@ from dotenv import dotenv_values, load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, model_validator
 
-from .agent_graph import build_3d_graph
-from .agent_logging import agent_logging, logger, request_log_id
-from .supervisor import decide_3d_route, nearest_text
+from ..guards.input_guard import inspect_user_message
+from ..guards.output_guard import sanitize_sources, sanitize_text, sanitize_trace
+from .logging import agent_logging, logger, request_log_id
+from ..db_agent.agent import answer_database_question
+from ..rag_agent.agent import retrieve_and_answer
+from ..supervisor.graph import build_assistant_graph
+from ..supervisor.supervisor import decide_route, nearest_text
 
-AI_SERVICE_ROOT = Path(__file__).resolve().parents[2]
+AI_SERVICE_ROOT = Path(__file__).resolve().parents[3]
 DOTENV_PATHS = (AI_SERVICE_ROOT / ".env", AI_SERVICE_ROOT.parent / ".env")
 for dotenv_path in DOTENV_PATHS:
     load_dotenv(dotenv_path, override=False)
@@ -146,8 +150,10 @@ class AssemblyConfiguration(BaseModel):
 
 
 class InterpretationResult(BaseModel):
-    route: Literal["knowledge", "configuration", "clarification"]
+    route: Literal["knowledge", "database", "configuration", "clarification"]
     answer: str | None = None
+    sources: list[dict[str, Any]] = Field(default_factory=list)
+    response_mode: Literal["text", "image", "both"] | None = None
     design: CandidateJewelryDesign | None = None
     draft: dict[str, Any] | None = None
     options: list[str] = Field(default_factory=list)
@@ -341,6 +347,8 @@ def map_material_and_gem_appearance(design: dict[str, Any]) -> dict[str, Any]:
 
 class AgentState(BaseModel):
     question: str
+    input_safe: bool = False
+    guard_message: str | None = None
     thread_id: str = "default"
     conversation_history: list[dict[str, str]] = Field(default_factory=list)
     current_design: dict[str, Any] | None = None
@@ -350,7 +358,8 @@ class AgentState(BaseModel):
     assembly: AssemblyConfiguration | None = None
     trace: list[dict[str, Any]] = Field(default_factory=list)
     use_local: bool = False
-    next_node: Literal["3d_react", "3d_local", "end"] = "end"
+    response_mode: Literal["text", "image", "both"] = "text"
+    next_node: Literal["jewelry_3d_agent", "rag_agent", "database_agent", "validation", "end"] = "end"
 
 
 def _state_to_dict(state: dict[str, Any] | AgentState) -> dict[str, Any]:
@@ -464,9 +473,15 @@ class ConfigurationAgent:
                 type(exc).__name__,
                 self.provider_error,
             )
-        self._graph = build_3d_graph(
-            AgentState, supervisor=self._supervisor, react=self._react,
-            local=self._local_fallback, validation=self._validate,
+        self._graph = build_assistant_graph(
+            AgentState,
+            input_guard=self._input_guard,
+            output_guard=self._output_guard,
+            supervisor=self._supervisor,
+            jewelry_specialist=self._run_specialist,
+            rag_specialist=self._run_rag_specialist,
+            database_specialist=self._run_database_specialist,
+            validation=self._validate,
         )
 
     @property
@@ -487,15 +502,95 @@ class ConfigurationAgent:
             "error": self.provider_error or self.last_request_error,
         }
 
+    def _input_guard(self, state: AgentState | dict[str, Any]) -> dict[str, Any]:
+        values = _state_to_dict(state)
+        safe, rejection = inspect_user_message(values.get("question"))
+        trace = list(values.get("trace", []))
+        trace.append({
+            "stage": "guard.input",
+            "tool": "input_guard",
+            "status": "passed" if safe else "rejected",
+        })
+        update: dict[str, Any] = {
+            "input_safe": safe,
+            "guard_message": rejection,
+            "trace": trace,
+        }
+        if not safe:
+            update["result"] = InterpretationResult(
+                route="clarification",
+                clarification=rejection or "Please enter a jewelry question or design request.",
+            )
+        logger.info(
+            "Input guard | request=%s outcome=%s",
+            request_log_id.get(), "passed" if safe else "rejected",
+        )
+        return update
+
+    def _output_guard(self, state: AgentState | dict[str, Any]) -> dict[str, Any]:
+        values = _state_to_dict(state)
+        result = values.get("result")
+        try:
+            result = result if isinstance(result, InterpretationResult) else InterpretationResult.model_validate(result)
+        except Exception:
+            result = InterpretationResult(
+                route="clarification",
+                clarification="I couldn't safely prepare that response. Please ask a jewelry question or design request.",
+            )
+
+        if not values.get("input_safe", False):
+            result = InterpretationResult(
+                route="clarification",
+                clarification=values.get("guard_message") or "I can help with jewelry information, catalog availability, and supported 3D designs.",
+            )
+        else:
+            if result.route == "configuration" and result.design is None:
+                result = InterpretationResult(
+                    route="clarification",
+                    clarification="I couldn't validate that design configuration. Please describe the ring or bracelet you want.",
+                )
+            answer = sanitize_text(result.answer)
+            clarification = sanitize_text(result.clarification, 1000)
+            if result.route in {"knowledge", "database"} and not answer:
+                answer = "I couldn't safely prepare an answer. Please rephrase your question."
+            if result.route == "clarification" and not clarification:
+                clarification = "Please clarify what jewelry information or supported design you need."
+            result = result.model_copy(update={
+                "answer": answer,
+                "clarification": clarification,
+                "sources": sanitize_sources(result.sources),
+                "options": [text for option in result.options[:10] if (text := sanitize_text(option, 200))],
+                "tool_calls": [],
+            })
+
+        trace = sanitize_trace(values.get("trace"))
+        trace.append({"stage": "guard.output", "tool": "output_guard", "status": "passed"})
+        logger.info("Output guard | request=%s outcome=passed", request_log_id.get())
+        return {"result": result, "trace": trace}
+
     def _supervisor(self, state: AgentState) -> dict[str, Any]:
+        trace = list(state.trace)
+        if state.result is not None:
+            trace.append({
+                "stage": "supervisor.return",
+                "tool": "supervisor_decision",
+                "status": "completed",
+                "next": "validation",
+            })
+            return {"next_node": "validation", "trace": trace}
+
         model = None if state.use_local else self.model
         provider = self.provider if model is not None else "local"
         logger.info("Supervisor started | request=%s provider=%s", request_log_id.get(), provider)
-        decision = decide_3d_route(state.question, state.current_design, state.conversation_history, model)
+        decision = decide_route(state.question, state.current_design, state.conversation_history, model)
         result = None
         next_node = "end"
         if decision.route == "jewelry_design":
-            next_node = "3d_react" if model is not None else "3d_local"
+            next_node = "jewelry_3d_agent"
+        elif decision.route == "knowledge":
+            next_node = "rag_agent"
+        elif decision.route == "database":
+            next_node = "database_agent"
         else:
             result = InterpretationResult(
                 route=decision.route,
@@ -507,7 +602,8 @@ class ConfigurationAgent:
         )
         return {
             "next_node": next_node,
-            "trace": [{
+            "response_mode": decision.response_mode,
+            "trace": [*trace, {
                 "stage": "supervisor.route",
                 "tool": "supervisor_decision" if model is not None else "local_semantic_routing",
                 "status": "completed",
@@ -516,6 +612,83 @@ class ConfigurationAgent:
             }],
             "result": result,
         }
+
+    def _run_specialist(self, state: dict[str, Any]) -> dict[str, Any]:
+        """Run the configured ReAct specialist or its local fallback implementation."""
+        if self.model is not None and not state.get("use_local", False):
+            return self._react(state)
+        return self._local_fallback(state)
+
+    def _run_rag_specialist(self, state: AgentState | dict[str, Any]) -> dict[str, Any]:
+        values = _state_to_dict(state)
+        response = retrieve_and_answer(
+            values["question"],
+            values.get("response_mode", "text"),
+            request_log_id.get(),
+        )
+        trace = list(values.get("trace", []))
+        trace.append({
+            "stage": "rag.agent",
+            "tool": "jewelry_rag_service",
+            "status": "completed",
+            "response_mode": response["response_mode"],
+            "source_count": len(response["sources"]),
+        })
+        result = InterpretationResult(
+            route="knowledge",
+            answer=response["answer"],
+            sources=response["sources"],
+            response_mode=response["response_mode"],
+        )
+        return {"result": result, "trace": trace}
+
+    def _run_database_specialist(self, state: AgentState | dict[str, Any]) -> dict[str, Any]:
+        values = _state_to_dict(state)
+        if self.model is None:
+            response = {
+                "answer": "Live database questions need a configured Gemini or Ollama model. Set it in ai-service/.env and restart the assistant.",
+                "tables": [],
+                "row_count": 0,
+            }
+            status = "unavailable"
+        else:
+            try:
+                response = answer_database_question(values["question"], self.model)
+                status = "completed"
+            except Exception as exc:
+                logger.error(
+                    "Database specialist unavailable | request=%s error_type=%s",
+                    request_log_id.get(), type(exc).__name__,
+                )
+                response = {
+                    "answer": "I couldn't query the live jewelry database. Check that MySQL is running and the database settings in BackEnd/.env are correct.",
+                    "tables": [],
+                    "row_count": 0,
+                }
+                status = "unavailable"
+
+        trace = list(values.get("trace", []))
+        trace.append({
+            "stage": "database.agent",
+            "tool": "read_only_mysql_query",
+            "status": status,
+            "tables": response["tables"],
+            "row_count": response["row_count"],
+        })
+        source = []
+        if response["tables"]:
+            source = [{
+                "label": "DB1",
+                "kind": "database",
+                "file_name": "Jewelry database",
+                "excerpt": f"Live read-only result from: {', '.join(response['tables'])}.",
+            }]
+        result = InterpretationResult(
+            route="database",
+            answer=response["answer"],
+            sources=source,
+        )
+        return {"result": result, "trace": trace}
 
     def _local_fallback(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
@@ -857,6 +1030,8 @@ class ConfigurationAgent:
         self.last_request_error = None
         inputs = {
             "thread_id": thread_id,
+            "input_safe": False,
+            "guard_message": None,
             "conversation_history": conversation_history or [],
             "question": question,
             "current_design": current_design,
@@ -864,7 +1039,9 @@ class ConfigurationAgent:
             "materials": materials,
             "result": None,
             "assembly": None,
+            "trace": [],
             "use_local": False,
+            "response_mode": "text",
         }
         config = {"configurable": {"thread_id": thread_id}}
         try:
@@ -888,7 +1065,7 @@ class ConfigurationAgent:
 
 
 class ConfigurationRequest(BaseModel):
-    question: str
+    question: str = Field(min_length=1, max_length=1000)
     current_design: dict[str, Any] | None = None
     inventory: list[dict[str, Any]] = Field(default_factory=list)
     materials: list[dict[str, Any]] = Field(default_factory=list)
@@ -915,7 +1092,7 @@ async def _lifespan(_app: FastAPI):
         yield
 
 
-app = FastAPI(title="SheCraft 3D Chatbot", version="1.0.0", lifespan=_lifespan)
+app = FastAPI(title="SheCraft Assistant Agents", version="1.0.0", lifespan=_lifespan)
 
 
 @app.get("/health")
@@ -923,8 +1100,9 @@ def health() -> dict[str, Any]:
     return {"status": "ok", **_get_configuration_agent().provider_status}
 
 
-@app.post("/v1/3d/configure")
-def configure_3d(
+@app.post("/v1/3d/configure", include_in_schema=False)
+@app.post("/v1/assistant/chat")
+def run_assistant(
     body: ConfigurationRequest,
     x_request_id: str | None = Header(default=None),
 ) -> dict[str, Any]:
@@ -971,6 +1149,10 @@ def configure_3d(
             os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
         )
         logger.error("3D request failed | request=%s step=3d.failed reason=%s detail=%s", request_id, type(exc).__name__, safe_error)
-        raise HTTPException(status_code=502, detail=safe_error) from exc
+        status_code = (
+            503 if "RAG service is unavailable" in safe_error or "RAG service returned HTTP 503" in safe_error
+            else 502
+        )
+        raise HTTPException(status_code=status_code, detail=safe_error) from exc
     finally:
         request_log_id.reset(request_token)

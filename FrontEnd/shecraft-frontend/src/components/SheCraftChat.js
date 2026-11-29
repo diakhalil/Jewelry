@@ -9,6 +9,7 @@ const timeFormat = new Intl.DateTimeFormat(undefined, {
   minute: "2-digit",
 });
 const maxQuestionLength = 1000;
+const ragApiUrl = (process.env.REACT_APP_RAG_API_URL || "http://localhost:8000").replace(/\/$/, "");
 
 function ChatMessage({ message, onPreview }) {
   const isAssistant = message.role === "assistant";
@@ -30,6 +31,25 @@ function ChatMessage({ message, onPreview }) {
           View your {message.design.kind} in 3D
           <ArrowUpRight size={16} aria-hidden="true" />
         </Link>
+      )}
+      {message.sources?.some((source) => source.kind === "image" && source.image_url) && (
+        <div className="sc-chat-image-results" aria-label="Retrieved jewelry images">
+          {message.sources
+            .filter((source) => source.kind === "image" && source.image_url)
+            .map((source) => (
+              <figure key={`${source.image_id || source.reference}-${source.title}`}>
+                <img
+                  src={source.image_url.startsWith("http") ? source.image_url : `${ragApiUrl}${source.image_url}`}
+                  alt={source.excerpt || `Retrieved image from ${source.title}`}
+                  loading="lazy"
+                />
+                <figcaption>
+                  {source.reference} | {source.title}
+                  {source.page != null ? ` | page ${Array.isArray(source.page) ? source.page.join(", ") : source.page}` : ""}
+                </figcaption>
+              </figure>
+            ))}
+        </div>
       )}
       {message.sources?.length > 0 && (
         <details className="sc-chat-sources">
@@ -127,6 +147,7 @@ export default function SheCraftChat() {
         role: "assistant",
         text: result.answer,
         sources: result.sources,
+        responseMode: result.responseMode,
         design: result.design,
         options: result.options,
         time: new Date(),
@@ -190,7 +211,7 @@ export default function SheCraftChat() {
         <div className="sc-chat-scroll" ref={logRef} tabIndex={0} aria-label="Chat conversation">
           <div className="sc-chat-message sc-chat-message--assistant">
             <div className="sc-chat-byline">SheCraft</div>
-            <p>Generate a ring or bracelet in 3D, or ask me about gemstones, sizing, and jewelry care.</p>
+            <p>Generate a ring or bracelet in 3D, or ask about jewelry. For a guide picture, say “show me a picture”; ask “explain it and show me a picture” for both text and images.</p>
           </div>
 
           <div role="log" aria-label="Messages" className="sc-chat-messages">

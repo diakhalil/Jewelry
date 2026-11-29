@@ -62,6 +62,7 @@ export async function askSheCraft(question, signal, onProgress = () => {}, conve
   return {
     answer: data.answer.trim(),
     sources: Array.isArray(data.sources) ? data.sources : [],
+    responseMode: data.responseMode,
     design: data.design,
     conversationId: data.conversationId,
     options: data.options,

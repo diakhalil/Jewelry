@@ -177,12 +177,26 @@ The repository ignores `.env`, `.env.*`, and `ai-service/.env` while allowing `.
 
 ### Generate a ring or bracelet
 
-Start the LangGraph 3D agent in a dedicated terminal.
+Install the Python dependencies once from an `ai-service` terminal. It needs Qdrant running with the text and image collections indexed, as described in [the RAG setup guide](ai-service/src/rag/README.md).
 
 ```powershell
 Set-Location .\ai-service
-& .\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
-& .\.venv\Scripts\python.exe -m uvicorn src.agents.chatbot:app --host 127.0.0.1 --port 8002 --log-level info
+py -3.11 -m pip install -r requirements.txt
+```
+
+Start the RAG API in its own terminal.
+
+```powershell
+Set-Location .\ai-service
+$env:RAG_MODE = 'server'
+py -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --reload
+```
+
+Start the LangGraph supervisor and its specialist agents in a second terminal.
+
+```powershell
+Set-Location .\ai-service
+py -3.11 -m uvicorn src.agents.jewelry_3d.agent:app --host 127.0.0.1 --port 8002 --log-level info
 ```
 
 In a **VS Code PowerShell terminal at the Jewelry repository root**, start Express or restart the existing process to load the new routes.
@@ -192,20 +206,26 @@ Set-Location .\BackEnd
 npm.cmd run dev
 ```
 
-In a second terminal from **Jewelry**, run `cd .\FrontEnd\shecraft-frontend` then `npm.cmd start`. Open `http://localhost:3000`, click **Ask SheCraft**, and try **Generate a gold sapphire ring** or **Make a silver bracelet**. Express generates a GLB with Blender and the chat links to a rotatable preview. The **Jewelry guides** button connects directly to the RAG service and displays cited passages and images.
+In a second terminal from **Jewelry**, run `cd .\FrontEnd\shecraft-frontend` then `npm.cmd start`. Open `http://localhost:3000`, click **Ask SheCraft**, and try **Generate a gold sapphire ring**, **How do I clean pearls?**, **Show me a picture of moonstone**, or **Explain moonstone's blue flash and show me a picture**. The supervisor routes design requests to the 3D specialist and knowledge questions to the RAG specialist. RAG requests can return text only, images only, or both. Express generates a GLB with Blender for supported designs and the chat links to a rotatable preview. The **Jewelry guides** button remains available as a standalone RAG chat.
 
 Express checks the Windows Blender installation folder and the `PATH`. For a custom installation, set `$env:BLENDER_PATH` to the full path of `blender.exe` in the Express terminal before you start it. Generated previews live in the server's bounded cache for up to an hour.
 
-The Express terminal logs request IDs, routing, Blender output, exports, and errors. The Python terminal logs retrieval, Gemini generation, and failures for requests sent to this branch's RAG service. Match the request ID in a chat error with the logs. You can also stream the progress events in PowerShell while Express is running.
+The Express terminal logs request IDs, routing, Blender output, exports, and errors. The supervisor service logs routing and RAG-agent handoff; the RAG API logs retrieval and Gemini generation. Match the request ID in a chat error with the logs. You can also stream the progress events in PowerShell while Express is running.
 
 ```powershell
 $body = @{question = 'Generate a gold sapphire ring'} | ConvertTo-Json -Compress
 $body | curl.exe -N http://localhost:5000/api/chat -H 'Content-Type: application/json' -H 'Accept: application/x-ndjson' --data-binary '@-'
 ```
 
-The agent lives at [ai-service/src/agents/chatbot.py](ai-service/src/agents/chatbot.py). Its health endpoint is `http://127.0.0.1:8002/health`, and Express sends it requests at `/v1/3d/configure`. Follow the same request ID through `3d.requested` in Express, `supervisor.routed` and the component lookup, assembly planner, material mapper, and validation logs in Python, then `blender.started` and `blender.exported` in Express.
+The supervisor service lives at [ai-service/src/agents/jewelry_3d/agent.py](ai-service/src/agents/jewelry_3d/agent.py). Its health endpoint is `http://127.0.0.1:8002/health`, and Express sends it requests at `/v1/assistant/chat` (`/v1/3d/configure` remains as a compatibility alias). Follow the same request ID through `assistant.requested` in Express, `supervisor.route`, the RAG handoff or 3D component lookup, assembly planner, material mapper, and validation logs in Python, then `blender.started` and `blender.exported` in Express.
 
-The [3D supervisor](ai-service/src/agents/supervisor.py) routes requests through the [LangGraph](ai-service/src/agents/agent_graph.py) to the configured ReAct agent or the local agent. Validation ends the graph. Knowledge questions exit back to Express for RAG, and unclear requests exit with a clarification.
+### Live jewelry catalog and inventory questions
+
+The supervisor can route questions about current jewelry products, materials, and stock to a read-only SQL specialist. It generates a query from the live MySQL schema, validates that it is a single safe `SELECT`, limits returned rows, and sends only the result rows to the language model for a concise answer. It can read only `accessory`, `bracelet`, `charm`, `earring`, `gems`, `material`, `necklace`, `ornaments`, `ring`, and `stone`. It cannot access customer, employee, order, or event tables, and it cannot write to the database.
+
+For local setup, the agent reads the existing `BackEnd/.env` database settings. For safer access, create a separate MySQL account with `SELECT` permission only on those ten catalog tables, then set `DB_AGENT_USER` and `DB_AGENT_PASSWORD` (and, if needed, `DB_AGENT_HOST`, `DB_AGENT_PORT`, and `DB_AGENT_NAME`) in `ai-service/.env`. Do not configure the chat agent with a MySQL root account for a shared or deployed environment. The deterministic backend models still handle normal application transactions such as orders and inventory updates; the conversational SQL agent is for read-only questions.
+
+The [supervisor](ai-service/src/agents/supervisor/supervisor.py) routes requests to the [3D specialist](ai-service/src/agents/jewelry_3d/agent.py), [RAG specialist](ai-service/src/agents/rag_agent/agent.py), or read-only database specialist through the [LangGraph](ai-service/src/agents/supervisor/graph.py). An input guard checks message size, control characters, and clearly unsafe out-of-scope requests before routing. Specialist results pass through domain validation and an output guard, which bounds answer/source sizes, checks for credential or raw SQL leakage, validates citation fields, and removes raw tool arguments/results from returned traces. These deterministic checks are defense in depth; they are not a complete prompt-injection detector. The graph uses an in-memory checkpointer keyed by conversation thread ID; checkpoints last only for the lifetime of the Python process.
 
 The 3D service writes the same timestamped lines to its terminal and to `ai-service/logs/shecraft-3d.log`. Each request line includes its ID. The supervisor line also shows the selected route, next node, and active provider. From the repository root, follow the file with PowerShell.
 
@@ -219,17 +239,16 @@ From the **Jewelry** folder in a new PowerShell terminal, start the local knowle
 
 ```powershell
 Set-Location .\ai-service
-$python = (Get-Command python.exe -ErrorAction SilentlyContinue).Source
-if (-not $python) { $python = "$env:USERPROFILE\anaconda3\python.exe" }
-if (-not (Test-Path .\.venv\Scripts\python.exe)) { & $python -m venv .venv }
-& .\.venv\Scripts\python.exe -m pip install -r requirements-local.txt
+$python = (Get-Command py.exe -ErrorAction SilentlyContinue).Source
+if (-not $python) { throw "Install Python 3.11 and the Windows Python launcher first." }
+& $python -3.11 -m pip install -r requirements-local.txt
 $env:RAG_MODE = 'local'
-& .\.venv\Scripts\python.exe -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --log-level info
+& $python -3.11 -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --log-level info
 ```
 
 Keep that terminal open and ask **How do I measure my ring size?** or **What is the birthstone for May?** in either chat. Run `Invoke-RestMethod http://127.0.0.1:8000/health` from another PowerShell terminal to see the number of indexed PDFs and the active answer mode.
 
-The 3D agent reports provider configuration at `http://127.0.0.1:8002/health`.
+The supervisor reports provider configuration at `http://127.0.0.1:8002/health`.
 
 ### Enable the full Docker-backed RAG service
 
@@ -247,23 +266,20 @@ From **Jewelry**, prepare the Python environment and index the PDFs. On a fresh 
 
 ```powershell
 Set-Location .\ai-service
-$python = (Get-Command python.exe -ErrorAction SilentlyContinue).Source
-if (-not $python) { $python = "$env:USERPROFILE\anaconda3\python.exe" }
-& $python -m venv .venv
-& .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-& .\.venv\Scripts\python.exe -u .\src\rag\scripts\pipeline.py
+py -3.11 -m pip install -r requirements.txt
+py -3.11 -u .\src\rag\scripts\pipeline.py
 ```
 
 Save your `GEMINI_API_KEY` in `ai-service/.env`. From **ai-service**, run the Python server in its own terminal and keep it open.
 
 ```powershell
 $env:RAG_MODE = 'server'
-& .\.venv\Scripts\python.exe -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --log-level info
+py -3.11 -m uvicorn app:app --app-dir src/rag/service --host 127.0.0.1 --port 8000 --log-level info
 ```
 
 From another terminal, run `Invoke-RestMethod http://127.0.0.1:8000/health` and `Invoke-RestMethod http://localhost:5000/api/chat/health`. Ask **How do I measure my ring size?** when both report ready.
 
-Express and the direct guides widget default to port `8000` for RAG. If you use a different RAG URL, set `RAG_API_URL` in `BackEnd/.env` and `REACT_APP_RAG_API_URL` in the frontend environment, then restart both.
+The RAG agent defaults to `http://127.0.0.1:8000`; set `RAG_SERVICE_URL` in `ai-service/.env` if that API uses another URL. Express health checks and the standalone guides widget use `RAG_API_URL` in `BackEnd/.env`, and the frontend uses `REACT_APP_RAG_API_URL` to load retrieved image files. Restart the affected services after changing these values.
 
 ## Standalone 3D ring demo
 
@@ -284,7 +300,7 @@ Run `node .\tools\test-design-conversation.cjs` from the repository root to veri
 
 The 3D Configuration Agent uses a LangGraph supervisor and a LangChain ReAct loop when a provider is available. The local fallback reads the same MySQL inventory and [component manifest](BackEnd/data/component_manifest.json). The planner requires approved component IDs, and Blender applies the planned materials to the generated model. Blender uses fixed geometry templates and supports a finite set of cuts, materials, and dimensions.
 
-Run `& .\ai-service\.venv\Scripts\python.exe .\ai-service\test_3d_local_fallback.py` from the repository root to test local routing, approved component selection, and rejection of unsupported dimensions.
+Run `py -3.11 .\ai-service\test_3d_local_fallback.py` from the repository root to test local routing, approved component selection, and rejection of unsupported dimensions.
 
 Terminal logs contain request IDs, validation, Blender output, export size, completion, cancellation, and errors. Chat reports actual execution stages. Preview links expire after one hour or a backend restart. Remote verification requires the deployed host's URL and runtime access.
 

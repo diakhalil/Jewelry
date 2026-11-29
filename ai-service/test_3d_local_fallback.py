@@ -8,19 +8,27 @@ from fastapi.testclient import TestClient
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
-from src.agents.supervisor import SupervisorDecision
+from src.agents.supervisor.supervisor import SupervisorDecision
 
 os.environ.pop("GEMINI_API_KEY", None)
 os.environ.pop("OLLAMA_MODEL", None)
 
-module = importlib.import_module("src.agents.chatbot")
+module = importlib.import_module("src.agents.jewelry_3d.agent")
 os.environ.pop("GEMINI_API_KEY", None)
 os.environ.pop("GOOGLE_API_KEY", None)
 os.environ.pop("OLLAMA_MODEL", None)
 agent = module.ConfigurationAgent()
 graph = agent._graph.get_graph()
-assert set(graph.nodes) == {"__start__", "supervisor", "3d_local", "3d_react", "validation", "__end__"}
-assert {edge.target for edge in graph.edges if edge.source == "supervisor"} == {"3d_local", "3d_react", "__end__"}
+assert set(graph.nodes) == {
+    "__start__", "input_guard", "supervisor", "jewelry_3d_agent", "rag_agent",
+    "database_agent", "validation", "output_guard", "__end__",
+}
+assert {edge.target for edge in graph.edges if edge.source == "supervisor"} == {
+    "jewelry_3d_agent", "rag_agent", "database_agent", "validation", "output_guard",
+}
+assert {edge.target for edge in graph.edges if edge.source == "input_guard"} == {"supervisor", "output_guard"}
+assert {edge.target for edge in graph.edges if edge.source == "output_guard"} == {"__end__"}
+assert {edge.target for edge in graph.edges if edge.source == "__start__"} == {"input_guard"}
 
 inventory = [
     {"gem": "Diamond", "cut": "round", "color": "clear", "qty": 157, "stoneID": "S001"},
@@ -46,13 +54,21 @@ assert result["result"].design.metal == "rose-gold"
 assert result["result"].design.gem == "emerald"
 assert result["assembly"] is not None
 assert any(trace["tool"] == "live_inventory_semantic_match" for trace in result["trace"])
-assert result["trace"][0]["next"] == "3d_local"
+assert next(event["next"] for event in result["trace"] if "next" in event) == "jewelry_3d_agent"
 assert agent._validate(result)["result"].route == "configuration"
 
-knowledge = agent.invoke("How do I measure my ring size?", None, inventory, materials)
+with patch.object(module, "retrieve_and_answer", return_value={
+    "answer": "Measure your finger with a ring sizer. [T1]",
+    "sources": [{"label": "T1", "kind": "text", "file_name": "Ring Size Guide.pdf"}],
+    "response_mode": "text",
+    "retrieval": {},
+}):
+    knowledge = agent.invoke("How do I measure my ring size?", None, inventory, materials)
 assert knowledge["result"].route == "knowledge"
+assert knowledge["result"].answer == "Measure your finger with a ring sizer. [T1]"
 assert knowledge["assembly"] is None
-assert [event["next"] for event in knowledge["trace"]] == ["end"]
+assert [event["next"] for event in knowledge["trace"] if "next" in event] == ["rag_agent", "validation"]
+assert any(event["stage"] == "rag.agent" for event in knowledge["trace"])
 
 unrelated = agent.invoke("Show me the event schedule", None, inventory, materials)
 assert unrelated["result"].route == "clarification"
@@ -129,7 +145,7 @@ configured.model = ScriptedToolModel(
     ],
 )
 react = configured.invoke("Make a rose gold emerald ring", None, inventory, materials)
-assert react["trace"][0]["next"] == "3d_react"
+assert next(event["next"] for event in react["trace"] if "next" in event) == "jewelry_3d_agent"
 assert react["result"].route == "configuration"
 assert module.AssemblyConfiguration.model_validate(react["assembly"]).gemstone_material.name == "Emerald"
 assert {entry["tool"] for entry in react["trace"] if entry["stage"] == "3d.react_tool_result"} == {
@@ -141,7 +157,7 @@ configured.model = ScriptedToolModel(
     responses=[AIMessage(content="Which size should I use?")],
 )
 clarification = configured.invoke("Make a ring", None, inventory, materials)
-assert clarification["trace"][0]["next"] == "3d_react"
+assert next(event["next"] for event in clarification["trace"] if "next" in event) == "jewelry_3d_agent"
 assert clarification["result"].route == "clarification"
 assert clarification["assembly"] is None
 assert configured.provider_status["connection"] == "verified"

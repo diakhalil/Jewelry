@@ -15,7 +15,7 @@ request_log_id: ContextVar[str] = ContextVar("request_log_id", default="-")
 
 @contextmanager
 def agent_logging():
-    root = Path(__file__).resolve().parents[2]
+    root = Path(__file__).resolve().parents[3]
     path = root / Path(os.getenv("THREE_D_LOG_PATH") or "logs/shecraft-3d.log")
     path.parent.mkdir(parents=True, exist_ok=True)
     formatter = logging.Formatter(

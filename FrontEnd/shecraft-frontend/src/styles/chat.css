@@ -217,6 +217,38 @@
   margin-top: var(--sc-space-2);
 }
 
+.sc-chat-image-results {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.sc-chat-image-results figure {
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  border: 1px solid #e2d8cc;
+  border-radius: 9px;
+  background: #fff;
+}
+
+.sc-chat-image-results img {
+  display: block;
+  width: 100%;
+  height: 128px;
+  object-fit: contain;
+  background: #f8f5f0;
+}
+
+.sc-chat-image-results figcaption {
+  padding: 6px;
+  color: #645648;
+  font-size: 11px;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
 .sc-chat-status {
   display: flex;
   align-items: center;

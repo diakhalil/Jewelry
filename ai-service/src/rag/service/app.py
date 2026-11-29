@@ -11,7 +11,7 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path, PureWindowsPath
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, Header, HTTPException
@@ -43,6 +43,7 @@ class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=2000)
     text_top_k: int = Field(default=5, ge=1, le=10)
     image_top_k: int = Field(default=3, ge=1, le=10)
+    response_mode: Literal["text", "image", "both"] = "both"
 
 
 class GeminiQueryEncoder:
@@ -241,8 +242,19 @@ def chat(request: ChatRequest, x_request_id: str | None = Header(default=None)):
         if local_rag is None:
             result = _ask_server(question, request, request_id)
         else:
+            if request.response_mode == "image":
+                raise HTTPException(
+                    status_code=503,
+                    detail="Image retrieval requires RAG_MODE=server with the Qdrant image collection available.",
+                )
             result = local_rag.ask(question, top_k=request.text_top_k, request_id=request_id)
             result["sources"] = _text_sources(result["sources"])
+            result["response_mode"] = "text"
+            if request.response_mode == "both":
+                result["answer"] = (
+                    "Image retrieval is unavailable in local mode; here is the text answer.\n\n"
+                    + result["answer"]
+                )
     except HTTPException as exc:
         logger.warning("request=%s step=chat.failed status=%s", request_id, exc.status_code)
         raise
@@ -263,27 +275,31 @@ def chat(request: ChatRequest, x_request_id: str | None = Header(default=None)):
 
 
 def _ask_server(question: str, request: ChatRequest, request_id: str):
-    logger.info("request=%s step=retrieval.started mode=server", request_id)
+    logger.info("request=%s step=retrieval.started mode=server response_mode=%s", request_id, request.response_mode)
     qdrant = _get_qdrant()
     encoder = GeminiQueryEncoder(_get_embedding_client())
-    text_results = retrieval.retrieve_dense_qdrant(
-        question,
-        qdrant,
-        encoder,
-        collection_name=TEXT_COLLECTION,
-        top_k=request.text_top_k,
-        model_name=EMBEDDING_MODEL,
-    )
-    image_results = retrieval.retrieve_images_qdrant(
-        question,
-        qdrant,
-        encoder,
-        collection_name=IMAGE_COLLECTION,
-        top_k=request.image_top_k,
-        model_name=EMBEDDING_MODEL,
-    )
-    text_contexts = text_results.to_dict(orient="records")
-    image_contexts = image_results.to_dict(orient="records")
+    text_contexts = []
+    image_contexts = []
+    if request.response_mode in ("text", "both"):
+        text_results = retrieval.retrieve_dense_qdrant(
+            question,
+            qdrant,
+            encoder,
+            collection_name=TEXT_COLLECTION,
+            top_k=request.text_top_k,
+            model_name=EMBEDDING_MODEL,
+        )
+        text_contexts = text_results.to_dict(orient="records")
+    if request.response_mode in ("image", "both"):
+        image_results = retrieval.retrieve_images_qdrant(
+            question,
+            qdrant,
+            encoder,
+            collection_name=IMAGE_COLLECTION,
+            top_k=request.image_top_k,
+            model_name=EMBEDDING_MODEL,
+        )
+        image_contexts = image_results.to_dict(orient="records")
     logger.info(
         "request=%s step=retrieval.completed text_sources=%s image_sources=%s",
         request_id, len(text_contexts), len(image_contexts),
@@ -311,6 +327,7 @@ def _ask_server(question: str, request: ChatRequest, request_id: str):
     return {
         "answer": answer,
         "sources": sources,
+        "response_mode": request.response_mode,
         "retrieval": {
             "text_method": "dense_qdrant",
             "image_method": "image_context_qdrant",

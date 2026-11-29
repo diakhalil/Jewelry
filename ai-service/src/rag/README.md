@@ -54,8 +54,11 @@ VLM descriptions, and embeddings. Normal runs are incremental.
    ```
 
    `GET http://localhost:8000/health` reports service and collection status;
-   `POST http://localhost:8000/api/chat` accepts `{"message":"..."}` and
-   returns a generated answer with retrieved text and image-description sources.
+   `POST http://localhost:8000/api/chat` accepts `{"message":"...","response_mode":"text"}`;
+   `response_mode` can be `text`, `image`, or `both`. The API returns a generated
+   answer with matching text and/or image-description sources.
+   The mode defaults to `both`. Image retrieval requires server mode and the Qdrant
+   image collection; local mode supports text, and degrades `both` to text with a note.
    Retrieved image files are served by `GET /api/images/{image_id}` from the
    local processed-document cache.
 

@@ -7,61 +7,52 @@ const materialModel = require("../models/materialModel");
 const ragBaseUrl = (process.env.RAG_API_URL || "http://127.0.0.1:8000").replace(/\/$/, "");
 const threeDBaseUrl = (process.env.THREE_D_AGENT_URL || "http://127.0.0.1:8002").replace(/\/$/, "");
 const streamType = "application/x-ndjson";
-const pythonRoutes = [
-  { path: "/api/chat", body: (question) => ({ message: question }) },
-  { path: "/v1/ask", body: (question) => ({ question, experience: "shecraft" }) },
-];
 const designSessions = new Map();
 
 function log(requestId, event, details = {}) {
   console.info(JSON.stringify({ time: new Date().toISOString(), requestId, event, ...details }));
 }
 
-async function askRag(question, requestId, signal) {
-  const options = {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Request-ID": requestId },
-    signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
-  };
-  let response;
-  for (const { path, body } of pythonRoutes) {
-    log(requestId, "rag.requested", { path });
-    response = await fetch(ragBaseUrl + path, { ...options, body: JSON.stringify(body(question)) });
-    log(requestId, "rag.responded", { path, status: response.status });
-    if (response.status !== 404 || path === pythonRoutes.at(-1).path) break;
-    await response.body?.cancel();
-  }
-
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new Error(`RAG HTTP ${response.status}`);
-  }
-
-  const result = await response.json();
-  if (typeof result.answer !== "string" || !result.answer.trim()) throw new Error("Empty RAG answer");
-  const sources = result.text_sources ?? result.sources;
-  return {
-    answer: result.answer,
-    sources: Array.isArray(sources) ? sources.flatMap((source, index) => {
-      if (typeof source?.file_name !== "string") return [];
-      return [{
-        reference: source.label ?? `T${index + 1}`,
-        title: source.file_name,
-        page: source.page_number ?? null,
-        excerpt: source.text ?? source.excerpt ?? "",
-      }];
-    }) : [],
-  };
+function formatRagSources(sources) {
+  if (!Array.isArray(sources)) return [];
+  return sources.flatMap((source, index) => {
+    if (typeof source?.file_name !== "string") return [];
+    const kind = source.kind === "image" ? "image" : "text";
+    return [{
+      reference: source.label ?? `${kind === "image" ? "I" : "T"}${index + 1}`,
+      title: source.file_name,
+      page: source.page_number ?? null,
+      excerpt: source.excerpt ?? source.text ?? "",
+      kind,
+      image_id: source.image_id ?? null,
+      image_url: source.image_url ?? null,
+      score: source.score ?? null,
+    }];
+  });
 }
 
-async function configure3d(question, currentDesign, conversationHistory, threadId, requestId, signal) {
+function formatDatabaseSources(sources) {
+  if (!Array.isArray(sources)) return [];
+  return sources.flatMap((source, index) => {
+    if (source?.kind !== "database") return [];
+    return [{
+      reference: source.label ?? `DB${index + 1}`,
+      title: source.file_name ?? "Jewelry database",
+      page: null,
+      excerpt: source.excerpt ?? "Live database query",
+      kind: "database",
+    }];
+  });
+}
+
+async function askAssistant(question, currentDesign, conversationHistory, threadId, requestId, signal) {
   const [inventory, materials] = await Promise.all([
     stoneModel.getAvailableStones(),
     materialModel.getAllMaterials(),
   ]);
   log(requestId, "3d.inventory_loaded", { inventoryCount: inventory.length, materialCount: materials.length });
-  log(requestId, "3d.requested", { path: "/v1/3d/configure" });
-  const response = await fetch(`${threeDBaseUrl}/v1/3d/configure`, {
+  log(requestId, "assistant.requested", { path: "/v1/assistant/chat" });
+  const response = await fetch(`${threeDBaseUrl}/v1/assistant/chat`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Request-ID": requestId },
     signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
@@ -74,14 +65,15 @@ async function configure3d(question, currentDesign, conversationHistory, threadI
       materials,
     }),
   });
-  log(requestId, "3d.responded", { status: response.status });
+  log(requestId, "assistant.responded", { status: response.status });
   if (!response.ok) {
     const payload = await response.json().catch(() => ({}));
     const detail = typeof payload.detail === "string" ? payload.detail : "";
     const error = new Error(detail || `3D agent HTTP ${response.status}`);
     if (/No configured LLM/i.test(detail)) error.code = "LLM_UNAVAILABLE";
-    else if (response.status === 502) error.code = "3D_AGENT_UNAVAILABLE";
+    else if (response.status >= 500) error.code = "ASSISTANT_UNAVAILABLE";
     else error.code = `3D_AGENT_HTTP_${response.status}`;
+    if (/RAG service/i.test(detail)) error.code = "RAG_SERVICE_UNAVAILABLE";
     throw error;
   }
   return response.json();
@@ -152,15 +144,15 @@ router.post("/", async (req, res) => {
     sendEvent({ type: "progress", message });
   };
 
-  let failureStep = "3d.configure";
+  let failureStep = "assistant";
   let design;
   try {
     log(requestId, "chat.started", { characters: question.length });
     progress("Understanding your request…");
     const conversationId = typeof req.body?.conversationId === "string" ? req.body.conversationId : randomUUID();
     const previous = designSessions.get(conversationId);
-    progress("Checking your request with the 3D agent…");
-    const interpretation = await configure3d(
+    progress("Choosing the right SheCraft specialist…");
+    const interpretation = await askAssistant(
       question,
       previous?.design ?? null,
       Array.isArray(previous?.history) ? previous.history : [],
@@ -180,12 +172,29 @@ router.post("/", async (req, res) => {
     }
     if (interpretation.route === "knowledge") {
       failureStep = "rag";
-      progress("Retrieving jewelry knowledge…");
-      const result = interpretation.answer
-        ? { answer: interpretation.answer, sources: [] }
-        : await askRag(question, requestId, controller.signal);
+      progress("Searching the jewelry guides…");
+      const result = {
+        answer: interpretation.answer || "I couldn't find a grounded answer in the jewelry guides.",
+        sources: formatRagSources(interpretation.sources),
+        responseMode: interpretation.response_mode || "text",
+      };
       rememberTurn(conversationId, previous, previous?.design ?? null, question, result.answer);
       result.conversationId = conversationId;
+      log(requestId, "chat.completed", { elapsedMs: Date.now() - started, sources: result.sources.length });
+      if (!stream) return res.json({ ...result, requestId });
+      sendEvent({ type: "result", ...result });
+      return res.end();
+    }
+    if (interpretation.route === "database") {
+      failureStep = "database";
+      progress("Checking the live jewelry database…");
+      const result = {
+        answer: interpretation.answer || "I couldn't find matching records in the database.",
+        sources: formatDatabaseSources(interpretation.sources),
+        responseMode: "text",
+        conversationId,
+      };
+      rememberTurn(conversationId, previous, previous?.design ?? null, question, result.answer);
       log(requestId, "chat.completed", { elapsedMs: Date.now() - started, sources: result.sources.length });
       if (!stream) return res.json({ ...result, requestId });
       sendEvent({ type: "result", ...result });
@@ -242,9 +251,12 @@ router.post("/", async (req, res) => {
       code, elapsedMs: Date.now() - started,
       reason: error.message.split("\n")[0].slice(0, 250),
     });
-    let message = failureStep === "3d.configure"
-      ? "The 3D agent could not process the request. Check its Python terminal for details."
+    let message = failureStep === "assistant"
+      ? "The SheCraft assistant could not process the request. Check the Python service logs for details."
       : "Jewelry answers are unavailable. Check that the Python RAG service is running.";
+    if (failureStep === "database") {
+      message = "Live database answers are unavailable. Check that MySQL is running and the database settings in BackEnd/.env are correct.";
+    }
     if (code === "UNSUPPORTED_DESIGN") message = error.message;
     if (code === "LLM_UNAVAILABLE") {
       message = "The AI agent is unavailable because no LLM is configured. Set GEMINI_API_KEY or start Ollama and set OLLAMA_MODEL in ai-service/.env, then restart the Python service.";
@@ -252,8 +264,11 @@ router.post("/", async (req, res) => {
     if (code === "ECONNREFUSED") {
       message = "A Python RAG or 3D chatbot service is unavailable. Check the service URLs and start both Python services.";
     }
-    if (code === "3D_AGENT_UNAVAILABLE") {
-      message = `The 3D agent failed: ${error.message}`;
+    if (code === "ASSISTANT_UNAVAILABLE") {
+      message = `The SheCraft assistant failed: ${error.message}`;
+    }
+    if (code === "RAG_SERVICE_UNAVAILABLE") {
+      message = "The jewelry guide service is unavailable. Start the RAG API and check RAG_SERVICE_URL in ai-service/.env.";
     }
     if (design) {
       message = "The 3D preview could not be generated. Try again and check the Blender logs if it persists.";
