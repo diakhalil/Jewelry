@@ -51,7 +51,9 @@ async function main() {
       assert.equal(result.type, "result", JSON.stringify(result));
       assert(events.some(event => event.message?.startsWith("Generating your")));
       assert(result.requestId);
-      assert(events.some(event => event.type === "trace" && event.stage === "supervisor.route"));
+      const route = events.find(event => event.type === "trace" && event.stage === "supervisor.route");
+      assert.equal(route?.route, "jewelry_design");
+      assert(["3d_local", "3d_react"].includes(route.next));
       assert(events.filter(event => event.type === "trace").every(event => event.requestId));
       const response = await fetch(base + "/models/" + result.design.id);
       assert.equal(response.status, 200);

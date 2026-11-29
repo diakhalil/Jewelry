@@ -1,6 +1,14 @@
 import importlib
 import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import Mock, patch
+
+from fastapi.testclient import TestClient
+from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
+from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableLambda
+from src.agents.supervisor import SupervisorDecision
 
 os.environ.pop("GEMINI_API_KEY", None)
 os.environ.pop("OLLAMA_MODEL", None)
@@ -10,6 +18,9 @@ os.environ.pop("GEMINI_API_KEY", None)
 os.environ.pop("GOOGLE_API_KEY", None)
 os.environ.pop("OLLAMA_MODEL", None)
 agent = module.ConfigurationAgent()
+graph = agent._graph.get_graph()
+assert set(graph.nodes) == {"__start__", "supervisor", "3d_local", "3d_react", "validation", "__end__"}
+assert {edge.target for edge in graph.edges if edge.source == "supervisor"} == {"3d_local", "3d_react", "__end__"}
 
 inventory = [
     {"gem": "Diamond", "cut": "round", "color": "clear", "qty": 157, "stoneID": "S001"},
@@ -35,11 +46,17 @@ assert result["result"].design.metal == "rose-gold"
 assert result["result"].design.gem == "emerald"
 assert result["assembly"] is not None
 assert any(trace["tool"] == "live_inventory_semantic_match" for trace in result["trace"])
+assert result["trace"][0]["next"] == "3d_local"
 assert agent._validate(result)["result"].route == "configuration"
 
 knowledge = agent.invoke("How do I measure my ring size?", None, inventory, materials)
 assert knowledge["result"].route == "knowledge"
 assert knowledge["assembly"] is None
+assert [event["next"] for event in knowledge["trace"]] == ["end"]
+
+unrelated = agent.invoke("Show me the event schedule", None, inventory, materials)
+assert unrelated["result"].route == "clarification"
+assert [event["next"] for event in unrelated["trace"]] == ["end"]
 
 without_emerald = [stone for stone in inventory if stone["gem"] != "Emerald"]
 out_of_stock = agent.invoke("Create a rose gold emerald ring", None, without_emerald, materials)
@@ -85,4 +102,66 @@ fallback = agent.invoke("Create a rose gold emerald ring", None, inventory, mate
 assert fallback["result"].design.gem == "emerald"
 assert agent.provider_status["connection"] == "failed"
 assert any(trace["tool"] == "live_inventory_semantic_match" for trace in fallback["trace"])
+
+
+class ScriptedToolModel(FakeMessagesListChatModel):
+    decision: module.InterpretationResult
+
+    def bind_tools(self, tools, **kwargs):
+        return self
+
+    def with_structured_output(self, schema, **kwargs):
+        result = SupervisorDecision(route="jewelry_design") if schema is SupervisorDecision else self.decision
+        return RunnableLambda(lambda _: result)
+
+
+configured = module.ConfigurationAgent()
+configured.provider = "gemini"
+configured.model = ScriptedToolModel(
+    decision=module.InterpretationResult(route="configuration", design=result["result"].design),
+    responses=[
+        AIMessage(content="", tool_calls=[
+            {"name": "component_3d_library_lookup", "args": {"design": design}, "id": "lookup"},
+            {"name": "modular_3d_assembly_planner", "args": {"design": design, "components": components}, "id": "plan"},
+            {"name": "material_gem_appearance_mapper", "args": {"design": design}, "id": "materials"},
+        ]),
+        AIMessage(content="Configuration ready."),
+    ],
+)
+react = configured.invoke("Make a rose gold emerald ring", None, inventory, materials)
+assert react["trace"][0]["next"] == "3d_react"
+assert react["result"].route == "configuration"
+assert module.AssemblyConfiguration.model_validate(react["assembly"]).gemstone_material.name == "Emerald"
+assert {entry["tool"] for entry in react["trace"] if entry["stage"] == "3d.react_tool_result"} == {
+    "component_3d_library_lookup", "modular_3d_assembly_planner", "material_gem_appearance_mapper",
+}
+
+configured.model = ScriptedToolModel(
+    decision=module.InterpretationResult(route="clarification", clarification="Which size should I use?"),
+    responses=[AIMessage(content="Which size should I use?")],
+)
+clarification = configured.invoke("Make a ring", None, inventory, materials)
+assert clarification["trace"][0]["next"] == "3d_react"
+assert clarification["result"].route == "clarification"
+assert clarification["assembly"] is None
+assert configured.provider_status["connection"] == "verified"
+
+request_id = "6711f5ec-9fc4-4354-89ac-ccdeb52d7176"
+with TemporaryDirectory() as directory:
+    log_path = Path(directory) / "shecraft-3d.log"
+    with patch.dict(os.environ, {"THREE_D_LOG_PATH": str(log_path), "THREE_D_LOCAL_ONLY": "1"}):
+        with TestClient(module.app) as client:
+            response = client.post(
+                "/v1/3d/configure",
+                headers={"X-Request-ID": request_id},
+                json={"question": "Design a rose gold emerald ring", "inventory": inventory, "materials": materials},
+            )
+    assert response.status_code == 200
+    assert response.json()["route"] == "configuration"
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    assert " | INFO | shecraft.agent.3d | LangGraph ready | " in lines[0]
+    for event in ("Supervisor route", "Component lookup complete", "Assembly planner complete",
+                  "Material mapper complete", "Validation complete"):
+        assert any(f" | INFO | shecraft.agent.3d | {event} | request={request_id}" in line for line in lines)
+
 print(result["result"].design.model_dump_json())

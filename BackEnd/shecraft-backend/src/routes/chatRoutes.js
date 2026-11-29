@@ -170,7 +170,10 @@ router.post("/", async (req, res) => {
     );
     for (const event of interpretation.trace ?? []) {
       log(requestId, event.stage, event);
-      if (stream) sendEvent({ type: "trace", stage: event.stage, tool: event.tool, status: event.status });
+      if (stream) {
+        const { stage, tool, status, route, next } = event;
+        sendEvent({ type: "trace", stage, tool, status, route, next });
+      }
       if (event.stage === "3d.component_lookup") progress("Comparing compatible components…");
       if (event.stage === "3d.assembly_planner") progress("Planning 3D assembly…");
       if (event.stage === "3d.material_mapper") progress("Mapping materials and gemstone appearance…");

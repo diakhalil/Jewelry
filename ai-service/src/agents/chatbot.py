@@ -1,22 +1,22 @@
 from __future__ import annotations
 
 import json
-import logging
 import math
 import os
 import re
 import uuid
-from contextvars import ContextVar
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Literal
 
 from dotenv import dotenv_values, load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field, model_validator
-from sklearn.feature_extraction.text import TfidfVectorizer
 
-logger = logging.getLogger("uvicorn.error.shecraft.3d")
-request_log_id: ContextVar[str] = ContextVar("request_log_id", default="-")
+from .agent_graph import build_3d_graph
+from .agent_logging import agent_logging, logger, request_log_id
+from .supervisor import decide_3d_route, nearest_text
+
 AI_SERVICE_ROOT = Path(__file__).resolve().parents[2]
 DOTENV_PATHS = (AI_SERVICE_ROOT / ".env", AI_SERVICE_ROOT.parent / ".env")
 for dotenv_path in DOTENV_PATHS:
@@ -44,26 +44,6 @@ def _sanitized_provider_error(error: Exception, secret: str | None = None) -> st
     message = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED]", message)
     message = re.sub(r"(?i)(api[_ -]?key[=:]\s*)\S+", r"\1[REDACTED]", message)
     return message.replace("\n", " ")[:300]
-
-
-SUPERVISOR_SYSTEM_PROMPT = """
-You are the SheCraft supervisor. Route each request using the live conversation state and available evidence.
-Do not recognize examples or use fixed answers.
-
-Available agents:
-- Customer Requirements Agent: interpret preferences, current-design state, missing fields, and follow-up modifications from evidence. Do not invent preferences or call the generator for unsupported incomplete requests.
-- Gemstone Knowledge Agent: retrieve grounded care, durability, symbolism, birthstone, and sizing evidence. Product inventory is separate from gemstone knowledge.
-- Jewelry Design Agent: construct an inventory-grounded candidate design. Preserve unchanged parameters across follow-up requests.
-- 3D Configuration Agent: receive the validated candidate design and decide, by ReAct reasoning and tool use, whether to call component-library lookup, modular assembly planning, or material/gem appearance mapping.
-- Validation Agent: validate component compatibility, dimensions, stock quantity, PBR values, and assembly status before Blender execution.
-
-The 3D Configuration Agent is an independent subagent. Add it to the graph for requests that create or modify a supported jewelry model.
-Route knowledge-only questions to the Gemstone Knowledge Agent.
-Route unclear requirements to a context-specific clarification rather than executing unnecessary tools.
-Preserve the current design on follow-up requests and change only explicitly requested fields.
-Gemini or another configured LLM enables enhanced ReAct reasoning. If no LLM is configured, use the local evidence-based fallback: live inventory, component manifest, TF-IDF routing, and RAG evidence. Never claim that an unavailable provider or generated asset exists.
-Never return API keys, provider secrets, private chain-of-thought, or raw credential values in messages or traces.
-"""
 
 
 THREE_D_SYSTEM_PROMPT = """
@@ -95,11 +75,6 @@ For tennis designs, collect the metal, diamond color, stone count, and ring size
 With no configured LLM, this subagent uses the same live tools through the local semantic fallback. The fallback must still return real component evidence and a Pydantic-validated assembly.
 Never expose API keys or secrets in tool inputs, traces, answers, or logs.
 """
-
-
-class SupervisorDecision(BaseModel):
-    route: Literal["knowledge", "jewelry_design", "clarification"]
-    reasoning: str
 
 
 class CandidateJewelryDesign(BaseModel):
@@ -206,16 +181,19 @@ def _compatible_components(design: CandidateJewelryDesign) -> list[dict[str, Any
 
 
 def lookup_components(design: dict[str, Any]) -> list[dict[str, Any]]:
-    logger.info("request=%s step=3d.component_lookup.started", request_log_id.get())
+    logger.info("Component lookup started | request=%s step=3d.component_lookup.started", request_log_id.get())
     matches = _compatible_components(CandidateJewelryDesign.model_validate(design))
     if not matches:
         raise ValueError("No approved component supports the requested configuration")
-    logger.info("request=%s step=3d.component_lookup.completed components=%s", request_log_id.get(), len(matches))
+    logger.info(
+        "Component lookup complete | request=%s step=3d.component_lookup.completed components=%s",
+        request_log_id.get(), ",".join(component["component_id"] for component in matches),
+    )
     return matches
 
 
 def plan_assembly(design: dict[str, Any], components: list[dict[str, Any]]) -> AssemblyConfiguration:
-    logger.info("request=%s step=3d.assembly_planner.started", request_log_id.get())
+    logger.info("Assembly planner started | request=%s step=3d.assembly_planner.started", request_log_id.get())
     parsed = CandidateJewelryDesign.model_validate(design)
     requested_ids = {component.get("component_id") for component in components}
     approved = {
@@ -294,7 +272,10 @@ def plan_assembly(design: dict[str, Any], components: list[dict[str, Any]]) -> A
         metal_material=metal,
         gemstone_material=gem,
     )
-    logger.info("request=%s step=3d.assembly_planner.completed transforms=%s", request_log_id.get(), len(transforms))
+    logger.info(
+        "Assembly planner complete | request=%s step=3d.assembly_planner.completed transforms=%s kind=%s style=%s",
+        request_log_id.get(), len(transforms), parsed.kind, parsed.style,
+    )
     return assembly
 
 
@@ -346,9 +327,12 @@ def plan_assembly_tool(design: dict[str, Any], components: list[dict[str, Any]])
 
 
 def map_material_and_gem_appearance(design: dict[str, Any]) -> dict[str, Any]:
-    logger.info("request=%s step=3d.material_mapper.started", request_log_id.get())
+    logger.info("Material mapper started | request=%s step=3d.material_mapper.started", request_log_id.get())
     metal, gem = _appearance_materials(CandidateJewelryDesign.model_validate(design))
-    logger.info("request=%s step=3d.material_mapper.completed", request_log_id.get())
+    logger.info(
+        "Material mapper complete | request=%s step=3d.material_mapper.completed metal=%s gemstone=%s",
+        request_log_id.get(), metal.name, gem.name if gem else "none",
+    )
     return {
         "metal_material": metal.model_dump(),
         "gemstone_material": gem.model_dump() if gem else None,
@@ -365,11 +349,8 @@ class AgentState(BaseModel):
     result: InterpretationResult | None = None
     assembly: AssemblyConfiguration | None = None
     trace: list[dict[str, Any]] = Field(default_factory=list)
-    retry_count: int = 0
-    llm_enabled: bool = False
     use_local: bool = False
-    supervisor_route: Literal["knowledge", "jewelry_design", "clarification"] | None = None
-    supervisor_reasoning: str | None = None
+    next_node: Literal["3d_react", "3d_local", "end"] = "end"
 
 
 def _state_to_dict(state: dict[str, Any] | AgentState) -> dict[str, Any]:
@@ -411,21 +392,6 @@ def _review_tennis_design(
         clarification=f"Your design is a {summary}. Shall I generate it?",
         options=["Generate it"],
     )
-
-
-def _validation_route(state: dict[str, Any] | AgentState) -> str:
-    value = _state_to_dict(state)
-    result = value.get("result")
-    route = result.route if hasattr(result, "route") else (
-        result.get("route") if isinstance(result, dict) else None
-    )
-    if (
-        route == "clarification"
-        and value.get("retry_count", 0) == 0
-        and value.get("llm_enabled")
-    ):
-        return "3d_react"
-    return "end"
 
 
 class ConfigurationAgent:
@@ -498,7 +464,10 @@ class ConfigurationAgent:
                 type(exc).__name__,
                 self.provider_error,
             )
-        self._graph = self._build_graph()
+        self._graph = build_3d_graph(
+            AgentState, supervisor=self._supervisor, react=self._react,
+            local=self._local_fallback, validation=self._validate,
+        )
 
     @property
     def provider_status(self) -> dict[str, Any]:
@@ -518,116 +487,42 @@ class ConfigurationAgent:
             "error": self.provider_error or self.last_request_error,
         }
 
-    def _build_graph(self) -> Any:
-        try:
-            from langgraph.graph import END, START, StateGraph
-            from langgraph.checkpoint.memory import MemorySaver
-        except Exception as exc:
-            raise RuntimeError(f"LangGraph is unavailable: {exc}") from exc
-
-        graph = StateGraph(AgentState)
-        graph.add_node("supervisor", self._supervisor)
-        graph.add_node("3d_react", self._react)
-        graph.add_node("3d_local", self._local_fallback)
-        graph.add_node("validation", self._validate)
-        graph.add_edge(START, "supervisor")
-        graph.add_conditional_edges(
-            "supervisor",
-            lambda state: (
-                "3d_react" if _state_to_dict(state).get("llm_enabled") and _state_to_dict(state).get("supervisor_route") == "jewelry_design"
-                else "3d_local" if _state_to_dict(state).get("supervisor_route") == "jewelry_design"
-                else "end"
-            ),
-            {"3d_react": "3d_react", "3d_local": "3d_local", "end": END},
-        )
-        graph.add_edge("3d_react", "validation")
-        graph.add_edge("3d_local", "validation")
-        graph.add_conditional_edges(
-            "validation",
-            _validation_route,
-            {"3d_react": "3d_react", "end": END},
-        )
-        return graph.compile(checkpointer=MemorySaver())
-
-    def _supervisor(self, state: dict[str, Any]) -> dict[str, Any]:
-        state = _state_to_dict(state)
-        provider = "local" if self.model is None or state["use_local"] else self.provider
-        logger.info("request=%s step=supervisor.started provider=%s", request_log_id.get(), provider)
-        if self.model is None or state["use_local"]:
-            return self._local_supervisor(state)
-        structured = self.model.with_structured_output(SupervisorDecision)
-        prompt = (
-            SUPERVISOR_SYSTEM_PROMPT
-            + "\nLive request: "
-            + state["question"]
-            + "\nCurrent design: "
-            + json.dumps(state.get("current_design"))
-            + "\nRecent conversation: "
-            + json.dumps(state["conversation_history"])
-        )
-        decision = structured.invoke(prompt)
-        logger.info("request=%s step=supervisor.routed route=%s", request_log_id.get(), decision.route)
-        trace = [{"stage": "supervisor.route", "tool": "supervisor_decision", "status": "completed", "route": decision.route}]
+    def _supervisor(self, state: AgentState) -> dict[str, Any]:
+        model = None if state.use_local else self.model
+        provider = self.provider if model is not None else "local"
+        logger.info("Supervisor started | request=%s provider=%s", request_log_id.get(), provider)
+        decision = decide_3d_route(state.question, state.current_design, state.conversation_history, model)
         result = None
-        if decision.route != "jewelry_design":
+        next_node = "end"
+        if decision.route == "jewelry_design":
+            next_node = "3d_react" if model is not None else "3d_local"
+        else:
             result = InterpretationResult(
-                route="knowledge" if decision.route == "knowledge" else "clarification",
-                answer=None,
-                clarification=decision.reasoning if decision.route == "clarification" else None,
+                route=decision.route,
+                clarification=decision.clarification if decision.route == "clarification" else None,
             )
+        logger.info(
+            "Supervisor route | request=%s step=supervisor.routed route=%s next=%s provider=%s",
+            request_log_id.get(), decision.route, next_node, provider,
+        )
         return {
-            **state,
-            "llm_enabled": True,
-            "supervisor_route": decision.route,
-            "supervisor_reasoning": decision.reasoning,
-            "trace": trace,
+            "next_node": next_node,
+            "trace": [{
+                "stage": "supervisor.route",
+                "tool": "supervisor_decision" if model is not None else "local_semantic_routing",
+                "status": "completed",
+                "route": decision.route,
+                "next": next_node,
+            }],
             "result": result,
-        }
-
-    @staticmethod
-    def _nearest_text(query: str, candidates: list[str]) -> tuple[str | None, float]:
-        candidates = [candidate for candidate in candidates if candidate.strip()]
-        if not candidates:
-            return None, 0.0
-        vectorizer = TfidfVectorizer(ngram_range=(1, 2), sublinear_tf=True)
-        matrix = vectorizer.fit_transform([query, *candidates])
-        scores = (matrix[1:] @ matrix[0].T).toarray().ravel()
-        index = int(scores.argmax())
-        return candidates[index], float(scores[index])
-
-    def _local_supervisor(self, state: dict[str, Any]) -> dict[str, Any]:
-        state = _state_to_dict(state)
-        question = state["question"]
-        knowledge_candidates = [
-            "gemstone care cleaning durability symbolism birthstone everyday wear measure ring size sizing",
-            "jewelry care gemstone hardness setting maintenance sizing guide",
-        ]
-        design_candidates = [
-            "generate create design make build ring bracelet jewelry model 3d",
-            "change customize metal gemstone size ring size band setting",
-        ]
-        _, knowledge_score = self._nearest_text(question, knowledge_candidates)
-        _, design_score = self._nearest_text(question, design_candidates)
-        route = "knowledge" if knowledge_score > design_score else "jewelry_design"
-        logger.info("request=%s step=supervisor.routed route=%s", request_log_id.get(), route)
-        trace = [{
-            "stage": "supervisor.route",
-            "tool": "local_semantic_routing",
-            "status": "completed",
-            "route": route,
-        }]
-        return {
-            **state,
-            "llm_enabled": False,
-            "supervisor_route": route,
-            "supervisor_reasoning": "Routed by the local semantic evidence index.",
-            "trace": trace,
-            "result": InterpretationResult(route="knowledge") if route == "knowledge" else None,
         }
 
     def _local_fallback(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
-        logger.info("request=%s step=3d.local_evidence.started", request_log_id.get())
+        logger.info(
+            "Local evidence loaded | request=%s step=3d.local_evidence.started stones=%s materials=%s",
+            request_log_id.get(), len(state["inventory"]), len(state["materials"]),
+        )
         question = str(state["question"])
         inventory = state.get("inventory", [])
         materials = state.get("materials", [])
@@ -635,7 +530,7 @@ class ConfigurationAgent:
         trace = list(state["trace"])
 
         kind_labels = ["ring", "bracelet"]
-        kind, kind_score = self._nearest_text(question, kind_labels)
+        kind, kind_score = nearest_text(question, kind_labels)
         current = dict(state.get("current_design") or {})
         if kind_score == 0:
             kind = current.get("kind")
@@ -654,7 +549,7 @@ class ConfigurationAgent:
             "plain": "plain without unadorned",
         }
         style_candidates = [style_labels.get(style, style) for style in supported_styles]
-        style_label, style_score = self._nearest_text(question, style_candidates)
+        style_label, style_score = nearest_text(question, style_candidates)
         style = supported_styles[style_candidates.index(style_label)] if style_label in style_candidates else current.get("style", "solitaire")
         if style_score == 0:
             style = current.get("style", "solitaire")
@@ -669,7 +564,7 @@ class ConfigurationAgent:
             if int(row.get("qty", 0) or 0) > 0
             and str(row.get("gem", "")).casefold() in supported_gems
         }
-        gem_label, gem_score = self._nearest_text(question, sorted(supported_gems))
+        gem_label, gem_score = nearest_text(question, sorted(supported_gems))
         gem = current.get("gem")
         if gem_score > 0:
             if gem_label not in available_gems:
@@ -700,7 +595,7 @@ class ConfigurationAgent:
             for row in materials
             if row.get("metal")
         ]
-        metal_label, metal_score = self._nearest_text(question, metal_labels)
+        metal_label, metal_score = nearest_text(question, metal_labels)
         metal_text = metal_label or ""
         metal = current.get("metal")
         if metal_score > 0:
@@ -734,7 +629,7 @@ class ConfigurationAgent:
             for row in inventory
             if row.get("cut") and str(row["cut"]).casefold() in {"round", "oval", "princess", "pear"}
         })
-        cut_label, cut_score = self._nearest_text(question, cut_labels)
+        cut_label, cut_score = nearest_text(question, cut_labels)
         if cut_label and cut_score >= 0.10:
             shape = cut_label.casefold()
 
@@ -764,7 +659,7 @@ class ConfigurationAgent:
             })
             if review is not None:
                 logger.info(
-                    "request=%s step=3d.clarification fields=%s",
+                    "Design clarification | request=%s step=3d.clarification fields=%s",
                     request_log_id.get(), review.missing_fields or ["confirmation"],
                 )
                 return {**state, "result": review}
@@ -816,7 +711,7 @@ class ConfigurationAgent:
 
     def _react(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
-        logger.info("request=%s step=3d.react.started provider=%s", request_log_id.get(), self.provider)
+        logger.info("ReAct agent started | request=%s step=3d.react.started provider=%s", request_log_id.get(), self.provider)
         if self.model is None:
             raise RuntimeError("No configured LLM: set GEMINI_API_KEY or OLLAMA_MODEL")
         from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
@@ -899,13 +794,12 @@ class ConfigurationAgent:
 
     def _validate(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
-        logger.info("request=%s step=3d.validation.started", request_log_id.get())
+        logger.info("Validation started | request=%s step=3d.validation.started", request_log_id.get())
         result = (
             InterpretationResult.model_validate(state["result"])
             if isinstance(state.get("result"), dict)
             else state["result"]
         )
-        retry_count = int(state.get("retry_count", 0))
         if result.route == "configuration" and result.design is not None:
             design = result.design
             if design.gem != "none":
@@ -919,8 +813,8 @@ class ConfigurationAgent:
                         "clarification": f"The current inventory has {quantity} {design.gem} stones. Choose a smaller count or a different gemstone.",
                         "missing_fields": ["stone_inventory"],
                     })
-                    logger.info("request=%s step=3d.validation.completed outcome=insufficient_inventory", request_log_id.get())
-                    return {**state, "result": result, "assembly": None, "retry_count": retry_count + 1}
+                    logger.info("Validation complete | request=%s step=3d.validation.completed outcome=insufficient_inventory", request_log_id.get())
+                    return {**state, "result": result, "assembly": None}
             unsupported = (
                 design.gemstone_shape != "round"
                 or design.gemstone_size_mm != 5.3
@@ -937,18 +831,18 @@ class ConfigurationAgent:
                     ),
                     "missing_fields": ["supported_template_dimensions"],
                 })
-                logger.info("request=%s step=3d.validation.completed outcome=unsupported_dimensions", request_log_id.get())
-                return {**state, "result": result, "assembly": None, "retry_count": retry_count + 1}
+                logger.info("Validation complete | request=%s step=3d.validation.completed outcome=unsupported_dimensions", request_log_id.get())
+                return {**state, "result": result, "assembly": None}
         if result.route == "configuration" and result.design is not None and state.get("assembly") is None:
             result = result.model_copy(update={
                 "route": "clarification",
                 "clarification": "A compatible 3D assembly could not be planned from the approved components.",
                 "missing_fields": ["assembly_configuration"],
             })
-            logger.info("request=%s step=3d.validation.completed outcome=missing_assembly", request_log_id.get())
-            return {**state, "result": result, "retry_count": retry_count + 1}
-        logger.info("request=%s step=3d.validation.completed outcome=%s", request_log_id.get(), result.route)
-        return {**state, "result": result, "retry_count": retry_count}
+            logger.info("Validation complete | request=%s step=3d.validation.completed outcome=missing_assembly", request_log_id.get())
+            return {**state, "result": result}
+        logger.info("Validation complete | request=%s step=3d.validation.completed outcome=%s", request_log_id.get(), result.route)
+        return {**state, "result": result}
 
     def invoke(
         self,
@@ -970,7 +864,6 @@ class ConfigurationAgent:
             "materials": materials,
             "result": None,
             "assembly": None,
-            "retry_count": 0,
             "use_local": False,
         }
         config = {"configurable": {"thread_id": thread_id}}
@@ -983,7 +876,7 @@ class ConfigurationAgent:
             if self.model is not None:
                 self.last_request_error = _sanitized_provider_error(exc, self._api_key)
                 logger.error(
-                    "request=%s step=3d.provider_fallback provider=%s model=%s reason=%s detail=%s",
+                    "Provider fallback | request=%s step=3d.provider_fallback provider=%s model=%s reason=%s detail=%s",
                     request_log_id.get(),
                     self.provider,
                     self.model_name,
@@ -1003,7 +896,6 @@ class ConfigurationRequest(BaseModel):
     thread_id: str = "default"
 
 
-app = FastAPI(title="SheCraft 3D Chatbot", version="1.0.0")
 configuration_agent: ConfigurationAgent | None = None
 
 
@@ -1012,6 +904,18 @@ def _get_configuration_agent() -> ConfigurationAgent:
     if configuration_agent is None:
         configuration_agent = ConfigurationAgent()
     return configuration_agent
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    with agent_logging() as log_path:
+        agent = _get_configuration_agent()
+        nodes = agent._graph.get_graph().nodes
+        logger.info("LangGraph ready | nodes=%s log=%s", ",".join(nodes), log_path)
+        yield
+
+
+app = FastAPI(title="SheCraft 3D Chatbot", version="1.0.0", lifespan=_lifespan)
 
 
 @app.get("/health")
@@ -1029,7 +933,7 @@ def configure_3d(
     except ValueError:
         request_id = str(uuid.uuid4())
     request_token = request_log_id.set(request_id)
-    logger.info("request=%s step=3d.started", request_id)
+    logger.info("3D request started | request=%s step=3d.started", request_id)
     try:
         result = _get_configuration_agent().invoke(
             body.question,
@@ -1059,14 +963,14 @@ def configure_3d(
             {"name": item["tool"], "stage": item["stage"], "status": item["status"]}
             for item in result.get("trace", [])
         ]
-        logger.info("request=%s step=3d.completed route=%s", request_id, interpretation.route)
+        logger.info("3D request complete | request=%s step=3d.completed route=%s", request_id, interpretation.route)
         return payload
     except Exception as exc:
         safe_error = _sanitized_provider_error(
             exc,
             os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
         )
-        logger.error("request=%s step=3d.failed reason=%s detail=%s", request_id, type(exc).__name__, safe_error)
+        logger.error("3D request failed | request=%s step=3d.failed reason=%s detail=%s", request_id, type(exc).__name__, safe_error)
         raise HTTPException(status_code=502, detail=safe_error) from exc
     finally:
         request_log_id.reset(request_token)

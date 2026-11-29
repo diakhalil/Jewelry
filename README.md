@@ -205,6 +205,14 @@ $body | curl.exe -N http://localhost:5000/api/chat -H 'Content-Type: application
 
 The agent lives at [ai-service/src/agents/chatbot.py](ai-service/src/agents/chatbot.py). Its health endpoint is `http://127.0.0.1:8002/health`, and Express sends it requests at `/v1/3d/configure`. Follow the same request ID through `3d.requested` in Express, `supervisor.routed` and the component lookup, assembly planner, material mapper, and validation logs in Python, then `blender.started` and `blender.exported` in Express.
 
+The [3D supervisor](ai-service/src/agents/supervisor.py) routes requests through the [LangGraph](ai-service/src/agents/agent_graph.py) to the configured ReAct agent or the local agent. Validation ends the graph. Knowledge questions exit back to Express for RAG, and unclear requests exit with a clarification.
+
+The 3D service writes the same timestamped lines to its terminal and to `ai-service/logs/shecraft-3d.log`. Each request line includes its ID. The supervisor line also shows the selected route, next node, and active provider. From the repository root, follow the file with PowerShell.
+
+```powershell
+Get-Content .\ai-service\logs\shecraft-3d.log -Tail 30 -Wait
+```
+
 ### Run jewelry knowledge questions locally
 
 From the **Jewelry** folder in a new PowerShell terminal, start the local knowledge service. It indexes the repository PDFs in an in-process Qdrant collection on startup. Add `GEMINI_API_KEY` to `ai-service/.env` and restart the service to use Gemini for answers based on those passages. When Gemini is unavailable, local mode returns matching passages with page citations.
