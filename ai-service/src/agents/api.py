@@ -43,13 +43,18 @@ def create_router(knowledge: Callable[[str], dict], graph_factory=build_graph) -
         async def stream():
             try:
                 config = {"configurable": {"thread_id": thread}, "recursion_limit": 28}
-                async for mode, data in graph.astream({"message": message}, config, stream_mode=["custom", "updates"]):
+                async for mode, data in graph.astream(
+                    {"message": message, "conversation_id": thread},
+                    config,
+                    stream_mode=["custom", "updates"],
+                ):
                     if mode == "custom":
                         yield json.dumps(data) + "\n"
                     elif "finish" in data:
                         final = data["finish"]
                         yield json.dumps({"type": "result", "answer": final["answer"],
-                                          "brief": final["brief"], "sources": final["sources"]}) + "\n"
+                                          "brief": final["brief"], "sources": final["sources"],
+                                          "validation_results": final.get("validation_results", [])}) + "\n"
             except Exception as exc:
                 logger.warning("Assistant turn failed (%s)", type(exc).__name__)
                 detail = "The assistant could not finish this turn. Please try again."

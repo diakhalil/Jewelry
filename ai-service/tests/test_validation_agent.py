@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import importlib.util
 import json
+import os
 import unittest
 from types import SimpleNamespace
+from pathlib import Path
 from unittest.mock import patch
 
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
@@ -14,6 +17,7 @@ from src.validation.agent import (
     VALIDATION_TOOLS,
     ValidationNarrative,
     create_validation_graph,
+    run_focused_catalog_validation_agent,
     run_validation_agent,
 )
 
@@ -559,6 +563,211 @@ class ValidationAgentTests(unittest.TestCase):
         self.assertIn("INVALID_ARGUMENT", details)
         self.assertIn("thought_signature", details)
         self.assertNotIn("super-secret-value", details)
+
+    def test_provider_429_diagnostics_distinguish_configured_and_provider_models(self):
+        error = RuntimeError("provider quota error")
+        error.status_code = 429
+        error.request_id = "req-safe-123"
+        error.body = {"error": {
+            "status": "RESOURCE_EXHAUSTED",
+            "message": (
+                "Quota exceeded for metric: generativelanguage.googleapis.com/requests; "
+                "model: gemini-3.6-flash. Retry in 1h24m24s. "
+                "api_key=super-secret-value https://provider.invalid/private"
+            ),
+            "details": [
+                {"@type": "type.googleapis.com/google.rpc.QuotaFailure", "violations": [{
+                    "quotaMetric": "generativelanguage.googleapis.com/requests"
+                }]},
+                {"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "5064s"},
+            ],
+        }}
+        diagnostics = agent_module._provider_error_diagnostics(
+            error, configured_model="gemini-3.5-flash"
+        )
+        summary = agent_module._safe_provider_error(
+            error, configured_model="gemini-3.5-flash"
+        )
+        self.assertEqual(diagnostics["configured_model"], "gemini-3.5-flash")
+        self.assertEqual(diagnostics["provider_model"], "gemini-3.6-flash")
+        self.assertEqual(diagnostics["http_status"], 429)
+        self.assertEqual(diagnostics["error_code"], "RESOURCE_EXHAUSTED")
+        self.assertEqual(diagnostics["quota_metric"], "generativelanguage.googleapis.com/requests")
+        self.assertEqual(diagnostics["retry_after"], "5064s")
+        self.assertEqual(diagnostics["provider_request_id"], "req-safe-123")
+        self.assertIn("configured_model=gemini-3.5-flash", summary)
+        self.assertIn("provider_model=gemini-3.6-flash", summary)
+        self.assertIn("HTTP 429", summary)
+        self.assertNotIn("super-secret-value", summary)
+        self.assertNotIn("provider.invalid", summary)
+
+    def test_generation_model_default_and_environment_override(self):
+        provider_path = Path(agent_module.__file__).resolve().parents[1] / "rag" / "scripts" / "11_generation.py"
+
+        def load_with(environ):
+            spec = importlib.util.spec_from_file_location("_test_generation_provider", provider_path)
+            module = importlib.util.module_from_spec(spec)
+            with patch.dict(os.environ, environ, clear=True), patch("dotenv.load_dotenv"):
+                spec.loader.exec_module(module)
+            return module.DEFAULT_LLM_MODEL
+
+        self.assertEqual(load_with({}), "gemini-3.5-flash")
+        self.assertEqual(load_with({"GENERATION_MODEL": "gemini-test-model"}), "gemini-test-model")
+
+    def test_focused_catalog_graph_binds_only_catalog_tool_and_lets_model_choose(self):
+        class ScriptedModel:
+            def __init__(self, calls):
+                self.calls = list(calls)
+                self.bound_names = []
+                self.seen_messages = []
+
+            def bind_tools(self, tools, tool_choice="auto"):
+                self.bound_names = [tool.name for tool in tools]
+                self.tool_choice = tool_choice
+                return self
+
+            def invoke(self, messages):
+                self.seen_messages.append(messages)
+                return self.calls.pop(0)
+
+        observed = []
+
+        def resolve_catalog(catalog_preferences: dict):
+            observed.append(catalog_preferences)
+            return {
+                "status": "not_found",
+                "requested_preferences": catalog_preferences,
+                "matches": {"stones": [{
+                    "status": "not_found",
+                    "requested_attributes": {"gem": "Diamond", "color": "Pink"},
+                    "candidates": [],
+                    "alternatives": [{"id": "S-PINK", "metadata": {"gem": "Sapphire", "color": "Pink"}}],
+                    "errors": ["No exact match."],
+                    "warnings": [],
+                }]},
+                "resolved": None,
+                "errors": [{"component": "stones", "message": "No exact match."}],
+                "warnings": [],
+            }
+
+        catalog_tool = StructuredTool.from_function(
+            resolve_catalog,
+            name="resolve_catalog",
+            description="Resolve exact customer catalog attributes.",
+            args_schema=agent_module._CatalogToolInput,
+        )
+        scripted = ScriptedModel([
+            AIMessage(content="", tool_calls=[{
+                "name": "resolve_catalog",
+                "args": {"catalog_preferences": {"stones": [{"gem": "Diamond", "color": "Pink"}]}},
+                "id": "catalog-only-call",
+                "type": "tool_call",
+            }]),
+            AIMessage(content="No pink diamond match; the returned pink sapphire is only a suggestion."),
+        ])
+        with patch.object(agent_module, "VALIDATION_TOOLS", [catalog_tool]):
+            state = run_focused_catalog_validation_agent({
+                "session_id": "focused-session",
+                "customer_preferences": {"source": "current_turn", "validation_scope": "focused_catalog_only"},
+                "message": "Is a pink diamond listed?",
+                "catalog_preferences": None,
+                "inventory_request": {},
+                "price_request": None,
+                "proposed_design": None,
+                "budget": None,
+                "three_d_configuration": None,
+                "revision_state": None,
+            }, agent_model=scripted, narrator=_narrator)
+
+        self.assertEqual(scripted.bound_names, ["resolve_catalog"])
+        self.assertEqual(scripted.tool_choice, "auto")
+        self.assertEqual(observed, [{"stones": [{"gem": "Diamond", "color": "Pink"}]}])
+        self.assertEqual([row["tool"] for row in state.tool_observations], ["resolve_catalog"])
+        catalog = state.validation_results["checks"]["catalog"]["result"]
+        self.assertIsNone(catalog["resolved"])
+        self.assertEqual(catalog["matches"]["stones"][0]["alternatives"][0]["id"], "S-PINK")
+        self.assertFalse(state.validation_results["complete_validation"])
+        self.assertFalse(state.routing_decision["approved"])
+        self.assertIsNone(state.validation_evidence)
+
+    def test_focused_catalog_runtime_rejects_unregistered_complete_tool(self):
+        class ImpossibleModel:
+            def __init__(self):
+                self.bound_names = []
+                self.steps = 0
+
+            def bind_tools(self, tools, tool_choice="auto"):
+                self.bound_names = [tool.name for tool in tools]
+                return self
+
+            def invoke(self, messages):
+                self.steps += 1
+                if self.steps == 1:
+                    return AIMessage(content="", tool_calls=[{
+                        "name": "run_unified_validation", "args": {}, "id": "forbidden-call", "type": "tool_call"
+                    }])
+                return AIMessage(content="I cannot run complete validation in a catalog-only request.")
+
+        model = ImpossibleModel()
+        catalog_tool = StructuredTool.from_function(
+            lambda catalog_preferences: {"status": "matched"},
+            name="resolve_catalog",
+            description="Resolve catalog attributes.",
+            args_schema=agent_module._CatalogToolInput,
+        )
+        with patch.object(agent_module, "VALIDATION_TOOLS", [catalog_tool]):
+            state = run_focused_catalog_validation_agent({
+                "session_id": "restricted-session", "message": "Check the pink diamond catalog entry.",
+                "customer_preferences": {}, "catalog_preferences": None, "inventory_request": {},
+                "price_request": None, "proposed_design": None, "budget": None,
+                "three_d_configuration": None, "revision_state": None,
+            }, agent_model=model, narrator=_narrator)
+        self.assertEqual(model.bound_names, ["resolve_catalog"])
+        self.assertEqual(state.tool_observations, [])
+        self.assertEqual(state.validation_results["status"], "error")
+        self.assertFalse(state.validation_results["complete_validation"])
+        self.assertFalse(state.routing_decision["approved"])
+        self.assertIsNone(state.validation_evidence)
+
+    def test_focused_catalog_same_session_does_not_reuse_previous_messages_or_evidence(self):
+        class OneCheckModel:
+            def __init__(self):
+                self.bound_names = []
+                self.seen = []
+
+            def bind_tools(self, tools, tool_choice="auto"):
+                self.bound_names = [tool.name for tool in tools]
+                return self
+
+            def invoke(self, messages):
+                self.seen.append([str(message.content) for message in messages])
+                return AIMessage(content="Please confirm the requested catalog preference.")
+
+        catalog_tool = StructuredTool.from_function(
+            lambda catalog_preferences: {"status": "not_found", "matches": {}},
+            name="resolve_catalog",
+            description="Resolve catalog attributes.",
+            args_schema=agent_module._CatalogToolInput,
+        )
+        model = OneCheckModel()
+        with patch.object(agent_module, "VALIDATION_TOOLS", [catalog_tool]):
+            first = run_focused_catalog_validation_agent({
+                "session_id": "same-validation-session", "message": "Check pink diamond.",
+                "customer_preferences": {"source": "current_turn"}, "catalog_preferences": None,
+                "inventory_request": {}, "price_request": None, "proposed_design": None,
+                "budget": None, "three_d_configuration": None, "revision_state": None,
+            }, agent_model=model, narrator=_narrator)
+            second = run_focused_catalog_validation_agent({
+                "session_id": "same-validation-session", "message": "Actually check blue sapphire.",
+                "customer_preferences": {"source": "current_turn"}, "catalog_preferences": None,
+                "inventory_request": {}, "price_request": None, "proposed_design": None,
+                "budget": None, "three_d_configuration": None, "revision_state": None,
+            }, agent_model=model, narrator=_narrator)
+        self.assertEqual(len(model.seen), 2)
+        self.assertIn("Actually check blue sapphire.", " ".join(model.seen[1]))
+        self.assertNotIn("Check pink diamond.", " ".join(model.seen[1]))
+        self.assertEqual(first.session_id, second.session_id)
+        self.assertIsNone(second.validation_evidence)
 
     def test_not_found_catalog_with_alternatives_routes_to_customer_confirmation(self):
         catalog_result = {

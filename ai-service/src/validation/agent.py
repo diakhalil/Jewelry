@@ -104,6 +104,7 @@ class ValidationAgentState(BaseModel):
     handoff: dict[str, Any] | None = None
     llm_status: Literal["pending", "used", "unavailable"] = "pending"
     llm_error: str | None = None
+    provider_diagnostics: dict[str, Any] = Field(default_factory=dict)
     llm_clarification_questions: list[str] = Field(default_factory=list)
     llm_revision_feedback: list[str] = Field(default_factory=list)
     # LangGraph's message reducer keeps ReAct tool-call/observation history per
@@ -349,41 +350,182 @@ class _GeminiToolCallingModel:
         )
 
 
-def _safe_provider_error(exc: Exception) -> str:
-    """Return useful provider diagnostics without credentials or raw request data."""
-    status_code = getattr(exc, "status_code", None)
+def _safe_model_label(value: Any) -> str | None:
+    """Keep model names as diagnostics, rejecting values that resemble credentials."""
+    if not isinstance(value, str):
+        return None
+    label = value.strip()
+    if (
+        not label
+        or len(label) > 128
+        or label.casefold().startswith(("aiza", "sk-", "bearer "))
+        or not re.fullmatch(r"[A-Za-z0-9._/-]+", label)
+    ):
+        return None
+    return label
+
+
+def _provider_error_diagnostics(
+    exc: Exception, *, configured_model: str | None = None
+) -> dict[str, Any]:
+    """Extract safe provider fields without serializing headers or raw requests."""
     body = getattr(exc, "body", None)
-    if status_code is None and body is None:
+    response = getattr(exc, "response", None)
+    if body is None and response is not None:
+        try:
+            body = response.json()
+        except Exception:
+            body = None
+
+    nodes: list[Mapping[str, Any]] = []
+    def visit(value: Any) -> None:
+        if isinstance(value, Mapping):
+            nodes.append(value)
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, (list, tuple)):
+            for child in value:
+                visit(child)
+    visit(body)
+
+    error_payload: Mapping[str, Any] = {}
+    if isinstance(body, Mapping):
+        candidate = body.get("error", body)
+        if isinstance(candidate, Mapping):
+            error_payload = candidate
+    elif isinstance(body, list) and body and isinstance(body[0], Mapping):
+        candidate = body[0].get("error", body[0])
+        if isinstance(candidate, Mapping):
+            error_payload = candidate
+
+    message = str(
+        error_payload.get("message")
+        or getattr(exc, "message", None)
+        or str(exc)
+    )
+    code = (
+        error_payload.get("status")
+        or error_payload.get("code")
+        or getattr(exc, "code", None)
+    )
+    status_code = getattr(exc, "status_code", None)
+    if status_code is None and response is not None:
+        status_code = getattr(response, "status_code", None)
+
+    provider_model = None
+    for node in nodes:
+        for key in ("model", "model_name", "modelName"):
+            provider_model = _safe_model_label(node.get(key))
+            if provider_model:
+                break
+        if provider_model:
+            break
+    if provider_model is None:
+        match = re.search(r"\bmodel\s*[:=]\s*([A-Za-z0-9][A-Za-z0-9._/-]{0,127})", message, re.IGNORECASE)
+        if match:
+            provider_model = _safe_model_label(match.group(1).rstrip(".,;:)]}"))
+
+    quota_metric = None
+    for node in nodes:
+        quota_metric = node.get("quotaMetric") or node.get("quota_metric")
+        if isinstance(quota_metric, str) and quota_metric.strip():
+            break
+        quota_metric = None
+    if quota_metric is None:
+        match = re.search(r"quota exceeded for metric\s*:\s*([^,\s]+)", message, re.IGNORECASE)
+        if match:
+            quota_metric = match.group(1)
+
+    retry_after = None
+    for node in nodes:
+        if str(node.get("@type", "")).endswith("RetryInfo"):
+            retry_after = node.get("retryDelay") or node.get("retry_after")
+            if retry_after:
+                break
+    if retry_after is None and response is not None:
+        headers = getattr(response, "headers", {})
+        if isinstance(headers, Mapping):
+            retry_after = headers.get("Retry-After") or headers.get("retry-after")
+    if retry_after is None:
+        match = re.search(r"retry in\s+([^.;\n]+)", message, re.IGNORECASE)
+        if match:
+            retry_after = match.group(1).strip()
+
+    message = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED]", message)
+    message = re.sub(r"sk-[A-Za-z0-9_-]{20,}", "[REDACTED]", message)
+    message = re.sub(
+        r"(?i)(api[_ -]?key|authorization|bearer|access[_ -]?token|x-goog-api-key)(\s*[:=]\s*)[^\s,;]+",
+        r"\1\2[REDACTED]",
+        message,
+    )
+    message = re.sub(r"https?://[^\s]+", "[provider URL]", message)[:900]
+
+    # Keep structured diagnostics to bounded, non-secret identifier formats too;
+    # provider error payloads are external input and must not bypass message redaction.
+    safe_code = str(code)[:120] if code is not None else None
+    if safe_code is not None and not re.fullmatch(r"[A-Za-z0-9_.-]+", safe_code):
+        safe_code = None
+    safe_metric = str(quota_metric)[:180] if quota_metric is not None else None
+    if safe_metric is not None and not re.fullmatch(r"[A-Za-z0-9_./:-]+", safe_metric):
+        safe_metric = None
+    safe_retry = str(retry_after)[:120] if retry_after is not None else None
+    if safe_retry is not None and not re.fullmatch(
+        r"(?:\d+(?:\.\d+)?[smhd])+|\d+", safe_retry.strip(), re.IGNORECASE
+    ):
+        safe_retry = None
+
+    diagnostics: dict[str, Any] = {
+        "configured_model": _safe_model_label(configured_model),
+        "provider_model": provider_model,
+        "http_status": status_code,
+        "error_code": safe_code,
+        "quota_metric": safe_metric,
+        "retry_after": safe_retry,
+        "message": message,
+    }
+    request_id = getattr(exc, "request_id", None)
+    if isinstance(request_id, str) and re.fullmatch(r"[A-Za-z0-9._-]{1,128}", request_id):
+        diagnostics["provider_request_id"] = request_id
+    return {key: value for key, value in diagnostics.items() if value is not None}
+
+
+def _safe_provider_error(exc: Exception, *, configured_model: str | None = None) -> str:
+    """Format useful provider diagnostics while keeping credentials and URLs redacted."""
+    diagnostics = _provider_error_diagnostics(exc, configured_model=configured_model)
+    status_code = diagnostics.get("http_status")
+    code = diagnostics.get("error_code")
+    if status_code is None and not code and not getattr(exc, "body", None):
         error_name = type(exc).__name__
         if error_name in {"ValidationError", "JSONDecodeError"}:
-            return f"Gemini response could not be parsed ({error_name})."
-        if "Connection" in error_name:
-            return f"Gemini provider connection failed ({error_name})."
-        if "Timeout" in error_name:
-            return f"Gemini provider request timed out ({error_name})."
-        return f"Gemini provider interaction failed ({error_name})."
-    details: Mapping[str, Any] = body if isinstance(body, Mapping) else {}
-    if isinstance(body, list) and body and isinstance(body[0], Mapping):
-        details = body[0]
-    error_payload = details.get("error", details)
-    if isinstance(error_payload, list) and error_payload and isinstance(error_payload[0], Mapping):
-        error_payload = error_payload[0].get("error", error_payload[0])
-    if not isinstance(error_payload, Mapping):
-        error_payload = {}
-    message = error_payload.get("message") or getattr(exc, "message", None) or str(exc)
-    code = error_payload.get("status") or error_payload.get("code") or getattr(exc, "code", None)
-    message = re.sub(r"(?i)(api[_ -]?key|authorization|bearer|access[_ -]?token)(\s*[:=]\s*)[^\s,;]+", r"\1\2[REDACTED]", str(message))
-    message = re.sub(r"https?://[^\s]+", "[provider URL]", message)
-    message = message[:900]
-    prefix = "Gemini provider request failed"
-    if status_code is not None:
-        prefix += f" (HTTP {status_code}"
-        if code:
-            prefix += f", {code}"
-        prefix += ")"
-    elif code:
-        prefix += f" ({code})"
-    return f"{prefix}: {message}"
+            prefix = f"Gemini response could not be parsed ({error_name})."
+        elif "Connection" in error_name:
+            prefix = f"Gemini provider connection failed ({error_name})."
+        elif "Timeout" in error_name:
+            prefix = f"Gemini provider request timed out ({error_name})."
+        else:
+            prefix = f"Gemini provider interaction failed ({error_name})."
+    else:
+        prefix = "Gemini provider request failed"
+        if status_code is not None:
+            prefix += f" (HTTP {status_code}"
+            if code:
+                prefix += f", {code}"
+            prefix += ")"
+        elif code:
+            prefix += f" ({code})"
+
+    metadata = []
+    for key, label in (
+        ("configured_model", "configured_model"),
+        ("provider_model", "provider_model"),
+        ("quota_metric", "quota_metric"),
+        ("retry_after", "retry_after"),
+    ):
+        if diagnostics.get(key):
+            metadata.append(f"{label}={diagnostics[key]}")
+    if diagnostics.get("message"):
+        metadata.append(str(diagnostics["message"]))
+    return prefix + (": " + "; ".join(metadata) if metadata else "")
 
 
 def _canonical_json(value: Any) -> str:
@@ -709,6 +851,7 @@ def create_validation_graph(
             "react_steps": 0,
             "agent_response": "",
             "agent_error": None,
+            "provider_diagnostics": {},
             "canonical_resolved_configuration": None,
             "input_conflicts": conflicts,
             "conversation_messages": messages,
@@ -717,10 +860,21 @@ def create_validation_graph(
 
     def llm_node(raw_state: Mapping[str, Any]) -> dict[str, Any]:
         state = _state_payload(raw_state)
+        configured_model = None
         try:
             if "model" not in model_cache:
                 model_cache["model"] = selected_model or _get_tool_calling_model(selected_tools)
             model = model_cache["model"]
+            configured_model = _safe_model_label(
+                getattr(model, "model", None)
+                or getattr(model, "model_name", None)
+                or getattr(model, "model_id", None)
+            )
+            if configured_model is None:
+                try:
+                    configured_model = _safe_model_label(_rag_generation_module().DEFAULT_LLM_MODEL)
+                except Exception:
+                    configured_model = None
             response = model.invoke([
                 SystemMessage(content=VALIDATION_AGENT_SYSTEM_PROMPT),
                 *_react_messages(raw_state),
@@ -746,11 +900,28 @@ def create_validation_graph(
                 "react_steps": state.get("react_steps", 0) + 1,
                 "agent_response": str(response.content or ""),
                 "agent_error": None,
+                "provider_diagnostics": {
+                    "configured_model": configured_model,
+                    "provider_model": _safe_model_label(
+                        response.response_metadata.get("model_name")
+                        if isinstance(response.response_metadata, Mapping) else None
+                    ),
+                },
             }
         except Exception as exc:
-            safe_error = _safe_provider_error(exc)
+            if configured_model is None:
+                try:
+                    configured_model = _safe_model_label(_rag_generation_module().DEFAULT_LLM_MODEL)
+                except Exception:
+                    configured_model = None
+            diagnostics = _provider_error_diagnostics(exc, configured_model=configured_model)
+            safe_error = _safe_provider_error(exc, configured_model=configured_model)
             logger.warning("Validation ReAct model call failed: %s", safe_error)
-            return {"agent_error": safe_error, "agent_response": ""}
+            return {
+                "agent_error": safe_error,
+                "agent_response": "",
+                "provider_diagnostics": diagnostics,
+            }
 
     def route_after_llm(raw_state: Mapping[str, Any]) -> str:
         state = _state_payload(raw_state)
@@ -966,7 +1137,9 @@ def create_validation_graph(
                 "llm_revision_feedback": revision_feedback,
             }
         except Exception as exc:
-            safe_error = _safe_provider_error(exc)
+            configured_model = state.get("provider_diagnostics", {}).get("configured_model")
+            diagnostics = _provider_error_diagnostics(exc, configured_model=configured_model)
+            safe_error = _safe_provider_error(exc, configured_model=configured_model)
             logger.warning("Validation narration is unavailable; using deterministic response: %s", safe_error)
             llm_status = "unavailable"
             llm_error = safe_error
@@ -979,6 +1152,10 @@ def create_validation_graph(
                 ],
                 "llm_status": llm_status,
                 "llm_error": llm_error,
+                "provider_diagnostics": {
+                    **state.get("provider_diagnostics", {}),
+                    "narration_error": diagnostics,
+                },
                 "llm_clarification_questions": [],
                 "llm_revision_feedback": [],
             }
@@ -1018,6 +1195,46 @@ def create_validation_graph(
 def get_validation_graph():
     """Process-local graph and MemorySaver; thread IDs isolate customer sessions."""
     return create_validation_graph()
+
+
+def create_focused_catalog_validation_graph(
+    *,
+    agent_model: Any | None = None,
+    narrator: Callable[[Mapping[str, Any]], ValidationNarrative] | None = None,
+):
+    """Create a fresh, bounded ReAct graph whose only executable tool is resolve_catalog."""
+    catalog_tool = next(tool for tool in VALIDATION_TOOLS if tool.name == "resolve_catalog")
+    return create_validation_graph(
+        checkpointer=MemorySaver(),
+        agent_model=agent_model,
+        narrator=narrator,
+        tools=[catalog_tool],
+    )
+
+
+def run_focused_catalog_validation_agent(
+    request: ValidationAgentRequest | Mapping[str, Any],
+    *,
+    agent_model: Any | None = None,
+    narrator: Callable[[Mapping[str, Any]], ValidationNarrative] | None = None,
+) -> ValidationAgentState:
+    """Run a current-turn catalog check with isolated state and enforced tool access."""
+    parsed = request if isinstance(request, ValidationAgentRequest) else ValidationAgentRequest.model_validate(request)
+    if (
+        parsed.proposed_design is not None
+        or parsed.budget is not None
+        or parsed.inventory_request
+        or parsed.price_request is not None
+        or parsed.catalog_preferences is not None
+        or parsed.three_d_configuration is not None
+        or parsed.three_d_field_provenance is not None
+        or parsed.three_d_confirmed_components is not None
+        or parsed.three_d_approved_mappings is not None
+        or parsed.revision_state is not None
+    ):
+        raise ValueError("Focused catalog mode accepts current-turn language only, not structured validation inputs.")
+    graph = create_focused_catalog_validation_graph(agent_model=agent_model, narrator=narrator)
+    return run_validation_agent(parsed, graph=graph)
 
 
 def run_validation_agent(
