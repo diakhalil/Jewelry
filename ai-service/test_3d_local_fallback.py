@@ -36,7 +36,7 @@ agent.model = ScriptedModel(
         {"name": "component_3d_library_lookup", "args": {"design": design.model_dump()}, "id": "lookup"},
         {"name": "modular_3d_assembly_planner", "args": {"design": design.model_dump(), "components": components}, "id": "plan"},
         {"name": "material_gem_appearance_mapper", "args": {"design": design.model_dump()}, "id": "appearance"},
-    ]), AIMessage(content="Configuration ready.")],
+    ]), AIMessage(content=module.InterpretationResult(route="configuration", design=design).model_dump_json())],
 )
 result = agent.invoke("Generate a rose gold sapphire solitaire ring in US size 8.", None,
                       [{"gem": "sapphire", "qty": 1}], [], thread_id=str(uuid4()))

@@ -26,7 +26,7 @@ function norm(s) {
 }
 
 /**
- * ✅ Fixed-price rules (ignores metal/material price for these cases)
+ * âœ… Fixed-price rules (ignores metal/material price for these cases)
  * You said:
  * - necklace + style "name" => 40
  * - ring style tennis => 70, aurora => 90, celeste => 80
@@ -132,46 +132,62 @@ async function reserveAndDecrementStones(conn, stones) {
   }
 }
 
-/**
- * ✅ pricing: basePrice + (optional material) + charms + stones
- * includeMaterial=true => adds material.price
- * includeMaterial=false => ignores material.price
- */
-async function computeAccessoryPrice(conn, accessoryID, { basePrice = 0, includeMaterial = true } = {}) {
-  const [[row]] = await conn.query(
-    `
-    SELECT
-      a.accessoryID,
-      (? + (CASE WHEN ? THEN COALESCE(m.price, 0) ELSE 0 END)
-        + COALESCE(ch.charmsTotal, 0)
-        + COALESCE(st.stonesTotal, 0)
-      ) AS totalPrice
-    FROM accessory a
-    JOIN material m ON m.materialID = a.materialID
+function normalizeDesignComponents({ charms = [], stones = [] } = {}, { requireExplicitQuantities = false } = {}) {
+  function normalize(items, idKey, label) {
+    if (!Array.isArray(items)) { if (requireExplicitQuantities) throw badRequest(label + " must be an array of confirmed selections"); return []; }
+    const totals = new Map();
+    for (const item of items) {
+      const id = item?.[idKey];
+      if (requireExplicitQuantities && (!item || typeof item !== "object" || Array.isArray(item) || typeof id !== "string" || !id.trim() || id !== id.trim())) throw badRequest(label + " selections require an exact component ID");
+      if (requireExplicitQuantities && (!Number.isSafeInteger(item.quantity) || item.quantity <= 0)) throw badRequest(label + " selections require an explicitly confirmed positive whole-number quantity");
+      if (!requireExplicitQuantities && !id) continue;
+      const q = requireExplicitQuantities ? item.quantity : (item.quantity == null ? 1 : Number(item.quantity));
+      if (!Number.isFinite(q) || q <= 0) { if (requireExplicitQuantities) throw badRequest(label + " quantity is invalid"); continue; }
+      const total = (totals.get(id) || 0) + q;
+      if (requireExplicitQuantities && !Number.isSafeInteger(total)) throw badRequest(label + " quantity total is invalid");
+      totals.set(id, total);
+    }
+    return [...totals.entries()].map(([id, requestedQuantity]) => ({ [idKey]: id, requestedQuantity, storedQuantity: Math.max(1, Math.trunc(requestedQuantity)) }));
+  }
+  return { charms: normalize(charms, "charmID", "Charm"), stones: normalize(stones, "stoneID", "Stone") };
+}
 
-    LEFT JOIN (
-      SELECT o.accessoryID, SUM(o.quantity * c.price) AS charmsTotal
-      FROM ornaments o
-      JOIN charm c ON c.charmID = o.charmID
-      WHERE o.accessoryID = ?
-      GROUP BY o.accessoryID
-    ) ch ON ch.accessoryID = a.accessoryID
+/** Shared calculation using the existing base-price policy and live database prices. */
+async function calculateDesignPrice(conn, design = {}, normalized = null, { requireExplicitQuantities = false } = {}) {
+  const { type, materialID, product = {}, charms = [], stones = [] } = design;
+  if (!["ring", "necklace", "bracelet", "earring"].includes(type)) throw badRequest("Unsupported accessory type");
+  if (typeof materialID !== "string" || !materialID.trim() || materialID !== materialID.trim()) throw badRequest("An explicitly selected materialID is required");
+  const components = normalized || normalizeDesignComponents({ charms, stones }, { requireExplicitQuantities });
+  const basePrice = getBasePrice(type, product), materialIncluded = basePrice <= 0;
+  const [[material]] = await conn.query("SELECT materialID, price FROM material WHERE materialID = ?", [materialID]);
+  if (!material) throw badRequest("Selected materialID does not exist");
+  const checkedPrice = (value, label) => { const n = Number(value); if (!Number.isFinite(n) || n < 0) throw badRequest("Invalid database price for " + label); return n; };
+  async function prices(table, idCol, entries) {
+    if (!entries.length) return new Map();
+    const ids = entries.map((x) => x[idCol]), marks = ids.map(() => "?").join(",");
+    const [rows] = await conn.query("SELECT " + idCol + ", price FROM " + table + " WHERE " + idCol + " IN (" + marks + ")", ids);
+    if (rows.length !== ids.length) throw badRequest("One or more selected components do not exist");
+    return new Map(rows.map((row) => [row[idCol], checkedPrice(row.price, table)]));
+  }
+  const cp=await prices("charm","charmID",components.charms), sp=await prices("stone","stoneID",components.stones), cents=(n)=>Math.round(n*100);
+  const charmLines=components.charms.map(({charmID,storedQuantity})=>{const unitPrice=cp.get(charmID);return {charmID,quantity:storedQuantity,unitPrice,lineTotal:cents(unitPrice*storedQuantity)/100};});
+  const stoneLines=components.stones.map(({stoneID,storedQuantity})=>{const unitPrice=sp.get(stoneID);return {stoneID,quantity:storedQuantity,unitPrice,lineTotal:cents(unitPrice*storedQuantity)/100};});
+  const charmTotal=charmLines.reduce((sum,x)=>sum+cents(x.lineTotal),0), stoneTotal=stoneLines.reduce((sum,x)=>sum+cents(x.lineTotal),0);
+  const materialPrice=checkedPrice(material.price,"material"), materialCost=materialIncluded?materialPrice:0;
+  return { totalPrice:(cents(basePrice)+cents(materialCost)+charmTotal+stoneTotal)/100, breakdown:{basePrice,material:{materialID,unitPrice:materialPrice,included:materialIncluded,lineTotal:materialCost},charms:charmLines,charmsTotal:charmTotal/100,stones:stoneLines,stonesTotal:stoneTotal/100} };
+}
 
-    LEFT JOIN (
-      SELECT g.accessoryID, SUM(g.quantity * s.price) AS stonesTotal
-      FROM gems g
-      JOIN stone s ON s.stoneID = g.stoneID
-      WHERE g.accessoryID = ?
-      GROUP BY g.accessoryID
-    ) st ON st.accessoryID = a.accessoryID
-
-    WHERE a.accessoryID = ?
-    `,
-    [Number(basePrice) || 0, includeMaterial ? 1 : 0, accessoryID, accessoryID, accessoryID]
-  );
-
-  if (!row) throw new Error(`Accessory not found for pricing: ${accessoryID}`);
-  return Number(row.totalPrice || 0);
+async function previewAccessoryPrice(design) {
+  const currency = String(process.env.SHECRAFT_PRICE_CURRENCY || "").trim().toUpperCase();
+  if (!/^[A-Z]{3}$/.test(currency)) {
+    const error = new Error("Accessory price currency is not configured.");
+    error.status = 503;
+    throw error;
+  }
+  const conn=await pool.getConnection(); let began=false;
+  try { await conn.beginTransaction(); began=true; const quote=await calculateDesignPrice(conn,design,null,{requireExplicitQuantities:true}); await conn.commit(); began=false; return { ...quote, currency }; }
+  catch(err) { if(began) await conn.rollback(); throw err; }
+  finally { conn.release(); }
 }
 
 async function upsertOrnaments(conn, accessoryID, charms) {
@@ -243,7 +259,7 @@ async function upsertGems(conn, accessoryID, stones) {
 // --- main transactional creator ---
 async function createAccessoryInstance({
   type, // "ring" | "necklace" | "bracelet" | "earring"
-  materialID, // ✅ MUST be provided by controller
+  materialID, // âœ… MUST be provided by controller
   nbOfCharms = 0,
   nbOfStones = 0,
   product,
@@ -307,13 +323,7 @@ async function createAccessoryInstance({
     await upsertGems(conn, accessoryID, stones);
 
     // 5) compute price and update accessory
-    const basePrice = getBasePrice(type, product);
-    const includeMaterial = basePrice <= 0; // fixed-price items ignore material
-
-    const computedPrice = await computeAccessoryPrice(conn, accessoryID, {
-      basePrice,
-      includeMaterial,
-    });
+    const { totalPrice: computedPrice } = await calculateDesignPrice(conn, { type, materialID, product, charms, stones });
 
     await conn.query(`UPDATE accessory SET price = ? WHERE accessoryID = ?`, [
       computedPrice,
@@ -401,6 +411,8 @@ async function cancelAccessoryReservation(accessoryID) {
 }
 
 module.exports = {
+  calculateDesignPrice,
+  previewAccessoryPrice,
   createAccessoryInstance,
   cancelAccessoryReservation,
 };

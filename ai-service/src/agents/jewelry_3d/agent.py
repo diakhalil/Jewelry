@@ -15,12 +15,13 @@ from typing import Any, Literal
 from dotenv import dotenv_values, load_dotenv
 from fastapi import FastAPI, Header, HTTPException
 from fastapi.responses import StreamingResponse
+from langchain_core.messages import AIMessage
 from pydantic import BaseModel, Field, model_validator
 
 from ..guards.input_guard import inspect_user_message
 from ..guards.output_guard import sanitize_data, sanitize_sources, sanitize_text, sanitize_trace
 from .logging import agent_logging, logger, request_log_id
-from ..db_agent.agent import answer_database_question
+from ..db_agent.agent import ValidationDatabaseEvidenceInterface, answer_database_question
 from ..rag_agent.agent import answer_with_react, retrieve_and_answer
 from ..requirements_agent.agent import update_requirements
 from ..shared.logging import invoke_tool_logged, stream_event_context
@@ -28,8 +29,24 @@ from ..shared.react import run_react_agent
 from ..shared.state import AgentState
 from ..shared.provider import provider_request_budget, provider_status
 from ..supervisor.graph import build_assistant_graph
-from ..supervisor.supervisor import decide_route
+from ..supervisor.supervisor import decide_route, nearest_text
 from .ring_sizing import RingSize
+from ..validation.supervisor_adapter import (
+    complete_case_from_requirements_brief,
+    focused_catalog_case_from_brief,
+    focused_inventory_case_from_request,
+    validate_supervisor_state,
+)
+from ..validation.agent import run_validation_agent
+from ..validation.providers import (
+    BackendPricingEvidenceProvider,
+    DatabaseAgentEvidenceProvider,
+    DatabaseEvidenceProvider,
+    PricingEvidenceProvider,
+    ThreeDAgentEvidenceProvider,
+    ThreeDEvidenceProvider,
+)
+from ..validation.schemas import TrustedValidationInputs
 
 AI_SERVICE_ROOT = Path(__file__).resolve().parents[3]
 DOTENV_PATHS = (AI_SERVICE_ROOT / ".env", AI_SERVICE_ROOT.parent / ".env")
@@ -134,6 +151,12 @@ Never expose API keys or secrets in tool inputs, traces, answers, or logs.
 Never call geometry tools for unsupported geometry or ambiguous sizing. Preserve any ambiguous size in draft and ask for its sizing system. Return route="clarification" with design=null and all supplied preferences in draft when anything required is missing or unsupported. Only put a fully valid renderable CandidateJewelryDesign in design. A rejected tool input is evidence to request clarification, not a reason to try the same invalid design with another tool. Do not claim a model is generated, since Blender runs downstream after validation.
 Return the final result using the InterpretationResult schema. Use route="configuration" only when
 the requested design is supported and its assembly is validated; otherwise return a clarification.
+At the end of the ReAct turn, return exactly one JSON object (no Markdown or surrounding prose)
+with this shape: {"route":"clarification","answer":null,"sources":[],"response_mode":null,
+"design":null,"draft":null,"options":[],"missing_fields":[],"clarification":"...",
+"tool_calls":[]}. Use the existing InterpretationResult and CandidateJewelryDesign field names.
+Set unused optional values to null or their empty-list defaults; never invent a design value to
+make the JSON complete.
 """
 
 
@@ -227,6 +250,55 @@ class InterpretationResult(BaseModel):
         return values
 
 
+def _parse_final_interpretation(messages: list[Any]) -> InterpretationResult:
+    """Validate final ReAct JSON locally; Gemini models may reject a structured-output prefill turn."""
+    final_message = messages[-1] if messages else None
+    if not isinstance(final_message, AIMessage) or final_message.tool_calls:
+        raise RuntimeError("3D ReAct agent did not return a final interpretation message.")
+    content = final_message.content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(getattr(block, "text", None), str):
+                parts.append(block.text)
+            else:
+                raise RuntimeError("3D ReAct agent returned unsupported final content.")
+        content = "".join(parts)
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("3D ReAct agent returned an empty final interpretation.")
+    text = content.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text[3:-3].strip()
+        if text[:4].casefold() == "json":
+            text = text[4:].lstrip()
+    try:
+        payload = json.loads(text)
+    except json.JSONDecodeError:
+        # Accept a single schema-checked JSON object wrapped in short provider
+        # prose, without trusting or returning that surrounding prose.
+        decoder = json.JSONDecoder()
+        payload = None
+        for offset, character in enumerate(text):
+            if character != "{":
+                continue
+            try:
+                payload, _end = decoder.raw_decode(text[offset:])
+            except json.JSONDecodeError:
+                continue
+            try:
+                return InterpretationResult.model_validate(payload)
+            except (TypeError, ValueError):
+                continue
+        else:
+            raise RuntimeError("3D ReAct agent returned invalid InterpretationResult JSON.") from None
+    try:
+        return InterpretationResult.model_validate(payload)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("3D ReAct agent returned invalid InterpretationResult JSON.") from exc
+
+
 class DesignToolInput(BaseModel):
     design: CandidateJewelryDesign
 
@@ -234,6 +306,17 @@ class DesignToolInput(BaseModel):
 class AssemblyPlannerToolInput(BaseModel):
     design: CandidateJewelryDesign
     components: list[dict[str, Any]]
+
+
+def unsupported_template_fields(design: CandidateJewelryDesign) -> list[str]:
+    """Return fields the current Blender template cannot represent."""
+    unsupported = []
+    if design.gemstone_shape != "round": unsupported.append("gemstone_shape")
+    if design.gemstone_size_mm != 5.3: unsupported.append("gemstone_size_mm")
+    if design.band_width_mm != 2.0: unsupported.append("band_width_mm")
+    if design.band_thickness_mm != 2.5: unsupported.append("band_thickness_mm")
+    if design.prong_count != 4: unsupported.append("prong_count")
+    return unsupported
 
 
 def load_manifest() -> dict[str, Any]:
@@ -420,7 +503,16 @@ def _state_to_dict(state: dict[str, Any] | AgentState) -> dict[str, Any]:
 class ConfigurationAgent:
     """LangGraph wrapper around three real LangChain tools."""
 
-    def __init__(self) -> None:
+    def __init__(
+        self,
+        *,
+        database_evidence_provider: DatabaseEvidenceProvider | None = None,
+        pricing_evidence_provider: PricingEvidenceProvider | None = None,
+        three_d_evidence_provider: ThreeDEvidenceProvider | None = None,
+    ) -> None:
+        self.database_evidence_provider = database_evidence_provider
+        self.pricing_evidence_provider = pricing_evidence_provider
+        self.three_d_evidence_provider = three_d_evidence_provider
         try:
             from langchain_core.tools import StructuredTool
             self.component_lookup_tool = StructuredTool.from_function(
@@ -486,6 +578,33 @@ class ConfigurationAgent:
                 self.model_name,
                 type(exc).__name__,
             )
+        # Provider construction is server-owned; absent configuration stays fail-closed.
+        if self.three_d_evidence_provider is None:
+            try:
+                from .evidence import validate_configuration_evidence
+                self.three_d_evidence_provider = ThreeDAgentEvidenceProvider(validate_configuration_evidence)
+            except Exception as exc:
+                logger.error("Validation provider unavailable | agent=three_d error_type=%s", type(exc).__name__)
+        if self.database_evidence_provider is None and self.model is not None:
+            try:
+                database_interface = ValidationDatabaseEvidenceInterface(self.model)
+                self.database_evidence_provider = DatabaseAgentEvidenceProvider(
+                    catalog_callable=database_interface.catalog_candidates,
+                    inventory_callable=database_interface.inventory_snapshot,
+                )
+            except Exception as exc:
+                logger.error("Validation provider unavailable | agent=database error_type=%s", type(exc).__name__)
+        if self.pricing_evidence_provider is None:
+            preview_endpoint = os.getenv("SHECRAFT_PRICING_PREVIEW_URL", "").strip()
+            approved_currency = os.getenv("SHECRAFT_PRICE_CURRENCY", "").strip().upper()
+            if preview_endpoint and approved_currency:
+                try:
+                    self.pricing_evidence_provider = BackendPricingEvidenceProvider(
+                        endpoint=preview_endpoint,
+                        currency_verifier=lambda value: value.strip().upper() == approved_currency,
+                    )
+                except Exception as exc:
+                    logger.error("Validation provider unavailable | agent=pricing error_type=%s", type(exc).__name__)
         self._graph = build_assistant_graph(
             AgentState,
             input_guard=self._input_guard,
@@ -515,6 +634,11 @@ class ConfigurationAgent:
             ),
             "error": self.provider_error or self.last_request_error,
             "error_type": getattr(self, "provider_error_type", None) or getattr(self, "last_request_error_type", None),
+            "validation_providers": {
+                "database": self.database_evidence_provider is not None,
+                "pricing": self.pricing_evidence_provider is not None,
+                "three_d": self.three_d_evidence_provider is not None,
+            },
         }
 
     def _input_guard(self, state: AgentState | dict[str, Any]) -> dict[str, Any]:
@@ -589,20 +713,35 @@ class ConfigurationAgent:
         }
 
     def _run_requirements_specialist(self, state: AgentState | dict[str, Any]) -> dict[str, Any]:
-        self._require_model()
         values = _state_to_dict(state)
+        provider_fallback = bool(values.get("use_local")) and self.model is not None
         response = update_requirements(
             values["question"],
             values.get("requirements_brief"),
             values.get("conversation_history", []),
             None if values.get("use_local") else self.model,
         )
+        if provider_fallback and response["answer"].startswith(
+            "The requirements assistant needs a configured Gemini or Ollama model."
+        ):
+            # The local fallback intentionally has no LLM. If the configured provider
+            # failed earlier in this request, do not misreport that as missing setup.
+            response["answer"] = (
+                "I couldn't update the design requirements because the configured AI "
+                "service is temporarily unavailable. Your saved design details have "
+                "not been changed. Please try again shortly."
+            )
         brief = response["brief"]
         trace = list(values.get("trace", []))
         trace.append({
             "stage": "requirements.agent",
             "tool": "customer_requirements_specialist",
-            "status": "completed",
+            "status": (
+                "unavailable"
+                if self.model is None
+                or provider_fallback and "temporarily unavailable" in response["answer"]
+                else "completed"
+            ),
             "brief_status": brief.get("status"),
             "preference_count": len(brief.get("preferences", [])),
         })
@@ -711,9 +850,28 @@ class ConfigurationAgent:
 
     def _run_database_specialist(self, state: AgentState | dict[str, Any]) -> dict[str, Any]:
         values = _state_to_dict(state)
-        self._require_model()
-        response = answer_database_question(values["question"], self.model)
-        status = "completed"
+        if self.model is None:
+            response = {
+                "answer": "Live database questions need a configured Gemini or Ollama model. Set it in ai-service/.env and restart the assistant.",
+                "tables": [],
+                "row_count": 0,
+            }
+            status = "unavailable"
+        else:
+            try:
+                response = answer_database_question(values["question"], self.model)
+                status = "completed"
+            except Exception as exc:
+                logger.error(
+                    "Database specialist unavailable | request=%s error_type=%s",
+                    request_log_id.get(), type(exc).__name__,
+                )
+                response = {
+                    "answer": "I couldn't complete the live catalog check right now. Please try again shortly.",
+                    "tables": [],
+                    "row_count": 0,
+                }
+                status = "unavailable"
 
         trace = list(values.get("trace", []))
         trace.append({
@@ -738,6 +896,262 @@ class ConfigurationAgent:
         )
         return {"result": result, "trace": trace}
 
+    def _local_fallback(self, state: dict[str, Any]) -> dict[str, Any]:
+        state = _state_to_dict(state)
+        brief = state.get("requirements_brief")
+        unresolved = []
+        preferences = brief.get("preferences", []) if isinstance(brief, dict) else []
+        if preferences:
+            style_values = set(CandidateJewelryDesign.model_fields["style"].annotation.__args__)
+            metal_values = set(CandidateJewelryDesign.model_fields["metal"].annotation.__args__)
+            jewelry_type = next((
+                preference.get("value", "").casefold()
+                for preference in preferences
+                if isinstance(preference, dict) and preference.get("field") == "jewelry_type"
+                and isinstance(preference.get("value"), str)
+            ), "")
+            for preference in preferences:
+                if not isinstance(preference, dict) or preference.get("intent") not in {"required", "preferred"}:
+                    continue
+                field, value = preference.get("field"), preference.get("value")
+                if field == "style" and isinstance(value, str) and value.casefold() not in style_values:
+                    unresolved.append("approved_style_mapping")
+                if field == "metal" and isinstance(value, str) and value.casefold() not in metal_values:
+                    unresolved.append("approved_metal_grade_mapping")
+                if (
+                    field == "measurement" and isinstance(value, str)
+                    and jewelry_type == "ring" and "mm" in value.casefold()
+                ):
+                    unresolved.append("confirmed_us_ring_size_or_approved_diameter_mapping")
+        else:
+            # A fresh turn may carry these explicit preferences before a Brief
+            # exists. The local fallback still cannot translate them into 3D
+            # enums or physical dimensions without an approved mapping.
+            question = str(state.get("question", ""))
+            if re.search(r"\b\d{1,2}\s*k(?:arat)?\s+gold\b", question, re.IGNORECASE):
+                unresolved.append("approved_metal_grade_mapping")
+            if re.search(r"\b[A-Z][A-Za-z0-9-]*\s+(?:Solitaire|Tennis|Plain)\b", question):
+                unresolved.append("approved_style_mapping")
+            if (
+                re.search(r"\b\d+(?:\.\d+)?\s*mm\b", question, re.IGNORECASE)
+                and re.search(r"\bring\b", question, re.IGNORECASE)
+                and re.search(r"\b(?:inner\s+)?diameter\b", question, re.IGNORECASE)
+            ):
+                unresolved.append("confirmed_us_ring_size_or_approved_diameter_mapping")
+        unresolved = sorted(set(unresolved))
+        if unresolved:
+            message = (
+                "I couldn't safely map the saved design brief into a 3D configuration. "
+                "No preview was generated. Please resolve the unsupported mappings before continuing: "
+                + ", ".join(unresolved) + "."
+            )
+            return {
+                **state,
+                "result": InterpretationResult(
+                    route="clarification",
+                    clarification=message,
+                    missing_fields=unresolved,
+                ),
+                "assembly": None,
+            }
+        logger.info(
+            "Local evidence loaded | request=%s step=3d.local_evidence.started stones=%s materials=%s",
+            request_log_id.get(), len(state["inventory"]), len(state["materials"]),
+        )
+        question = str(state["question"])
+        inventory = state.get("inventory", [])
+        materials = state.get("materials", [])
+        manifest = load_manifest()
+        trace = list(state["trace"])
+
+        kind_labels = ["ring", "bracelet"]
+        kind, kind_score = nearest_text(question, kind_labels)
+        current = dict(state.get("current_design") or {})
+        if kind_score == 0:
+            kind = current.get("kind")
+        if kind is None:
+            kind = "ring"
+
+        supported_styles = sorted({
+            style
+            for component in manifest["components"]
+            if component["role"] == "band" and kind in component["supported_kinds"]
+            for style in component["supported_styles"]
+        })
+        style_labels = {
+            "solitaire": "solitaire single center gemstone",
+            "tennis": "tennis eternity",
+            "plain": "plain without unadorned",
+        }
+        style_candidates = [style_labels.get(style, style) for style in supported_styles]
+        style_label, style_score = nearest_text(question, style_candidates)
+        style = supported_styles[style_candidates.index(style_label)] if style_label in style_candidates else current.get("style", "solitaire")
+        if style_score == 0:
+            style = current.get("style", "solitaire")
+
+        supported_gems = {
+            material for component in manifest["components"] if component["role"] == "gemstone"
+            for material in component["supported_materials"]
+        }
+        available_gems = {
+            str(row["gem"]).casefold()
+            for row in inventory
+            if int(row.get("qty", 0) or 0) > 0
+            and str(row.get("gem", "")).casefold() in supported_gems
+        }
+        gem_label, gem_score = nearest_text(question, sorted(supported_gems))
+        gem = current.get("gem")
+        if gem_score > 0:
+            if gem_label not in available_gems:
+                return {
+                    **state, "result": InterpretationResult(
+                        route="clarification",
+                        clarification=f"{gem_label.capitalize()} is unavailable in the current inventory.",
+                        missing_fields=["available_gemstone"],
+                    ),
+                }
+            gem = gem_label
+        gem = gem or "none"
+        if style == "tennis":
+            if "diamond" not in available_gems:
+                return {
+                    **state, "result": InterpretationResult(
+                        route="clarification", clarification="A tennis preview requires available diamond inventory.",
+                    ),
+                }
+            gem = "diamond"
+        if style == "plain":
+            gem = "none"
+        elif style == "solitaire" and gem == "none":
+            style = "plain"
+
+        metal_labels = [
+            " ".join(str(row.get(field, "")) for field in ("metal", "materialID"))
+            for row in materials
+            if row.get("metal")
+        ]
+        metal_label, metal_score = nearest_text(question, metal_labels)
+        metal_text = metal_label or ""
+        metal = current.get("metal")
+        if metal_score > 0:
+            if "rose" in metal_text.casefold():
+                metal = "rose-gold"
+            elif "silver" in metal_text.casefold():
+                metal = "silver"
+            elif "gold" in metal_text.casefold():
+                metal = "gold"
+        selected_metal = metal
+        metal = metal or "gold"
+
+        size_match = re.search(r"\bus\s*(?:ring\s*)?size\s*(\d+(?:\.\d+)?)", question, re.I)
+        ring_size = float(size_match.group(1)) if size_match else current.get("ring_size")
+        diameter_match = re.search(r"(?:diameter|inner diameter)[^\d]*(\d+(?:\.\d+)?)\s*mm", question, re.I)
+        diameter_match = diameter_match or re.fullmatch(r"\s*(\d+(?:\.\d+)?)\s*mm\s*", question, re.I)
+        bracelet_diameter = float(diameter_match.group(1)) if diameter_match else current.get("bracelet_diameter_mm")
+
+        count_match = re.search(r"(\d+)\s*(?:stones|diamonds|gems)", question, re.I)
+        stone_count = int(count_match.group(1)) if count_match else current.get("stone_count")
+        if style == "tennis" and not count_match and re.search(r"\bmore\s+(?:stones|diamonds|gems)\b", question, re.I):
+            stone_count = None
+        color_match = re.search(r"(?<!rose )\b(white|pink|blue|yellow|green)\b(?!\s+gold)", question, re.I)
+        color = color_match.group(1).lower() if color_match else current.get("diamond_color")
+        if style == "tennis" and not color_match and re.search(r"\b(?:change|different)\b.*\bcolou?r\b", question, re.I):
+            color = None
+
+        shape = current.get("gemstone_shape", "round")
+        cut_labels = sorted({
+            str(row.get("cut"))
+            for row in inventory
+            if row.get("cut") and str(row["cut"]).casefold() in {"round", "oval", "princess", "pear"}
+        })
+        cut_label, cut_score = nearest_text(question, cut_labels)
+        if cut_label and cut_score >= 0.10:
+            shape = cut_label.casefold()
+
+        gem_size_match = re.search(r"(\d+(?:\.\d+)?)\s*(?:mm|millimeter|millimetre)", question, re.I)
+        gemstone_size = float(gem_size_match.group(1)) if gem_size_match and not diameter_match else current.get("gemstone_size_mm", 5.3)
+
+        design = {
+            "kind": kind,
+            "style": style,
+            "metal": metal,
+            "gem": gem,
+            "gemstone_shape": shape,
+            "gemstone_size_mm": gemstone_size,
+            "band_width_mm": current.get("band_width_mm", 2.0),
+            "band_thickness_mm": current.get("band_thickness_mm", 2.5),
+            "prong_count": current.get("prong_count", 4),
+            "stone_count": stone_count if style == "tennis" else 1,
+            "diamond_color": color or "white",
+            "ring_size": (ring_size or 7.0) if kind == "ring" else None,
+            "bracelet_diameter_mm": (bracelet_diameter or 60.0) if kind == "bracelet" else None,
+        }
+
+        if style == "tennis":
+            review = _review_tennis_design(question, design, current, {
+                "metal": selected_metal, "stone_count": stone_count, "diamond_color": color,
+                "ring_size": ring_size, "bracelet_diameter_mm": bracelet_diameter,
+            })
+            if review is not None:
+                logger.info(
+                    "Design clarification | request=%s step=3d.clarification fields=%s",
+                    request_log_id.get(), review.missing_fields or ["confirmation"],
+                )
+                return {**state, "result": review}
+
+        trace.append({
+            "stage": "3d.local_evidence",
+            "tool": "live_inventory_semantic_match",
+            "status": "completed",
+            "kind": kind,
+            "metal": metal,
+            "gem": gem,
+            "shape": shape,
+        })
+        try:
+            components = invoke_tool_logged(
+                self.component_lookup_tool, {"design": design}, agent="jewelry_3d_local",
+            )
+            trace.append({"stage": "3d.component_lookup", "tool": self.component_lookup_tool.name, "status": "completed", "component_count": len(components)})
+        except Exception as exc:
+            return {
+                **state,
+                "trace": trace,
+                "result": InterpretationResult(
+                    route="clarification",
+                    clarification=str(exc),
+                    missing_fields=["compatible_component"],
+                ),
+            }
+        try:
+            assembly = invoke_tool_logged(
+                self.assembly_planner_tool,
+                {"design": design, "components": components},
+                agent="jewelry_3d_local",
+            )
+            trace.append({"stage": "3d.assembly_planner", "tool": "modular_assembly_planner", "status": "completed"})
+        except Exception as exc:
+            return {
+                **state,
+                "trace": trace,
+                "result": InterpretationResult(
+                    route="clarification",
+                    clarification=str(exc),
+                    missing_fields=["assembly_configuration"],
+                ),
+            }
+        mapped = invoke_tool_logged(
+            self.material_mapper_tool, {"design": design}, agent="jewelry_3d_local",
+        )
+        assembly_payload = assembly.model_dump() if hasattr(assembly, "model_dump") else dict(assembly)
+        assembly_payload["metal_material"] = mapped["metal_material"]
+        assembly_payload["gemstone_material"] = mapped["gemstone_material"]
+        assembly = AssemblyConfiguration.model_validate(assembly_payload)
+        trace.append({"stage": "3d.material_mapper", "tool": "material_gem_appearance_mapper", "status": "completed"})
+
+        result = InterpretationResult(route="configuration", design=CandidateJewelryDesign.model_validate(design))
+        return {**state, "trace": trace, "result": result, "assembly": assembly}
+
     def _react(self, state: dict[str, Any]) -> dict[str, Any]:
         logger.info("ReAct agent started | request=%s step=3d.react.started provider=%s", request_log_id.get(), self.provider)
         if self.model is None:
@@ -758,7 +1172,7 @@ class ConfigurationAgent:
                 return func(design, **kwargs)
             return invoke
 
-        tools = [tool.model_copy(update={"func": validate_template_input(tool.func), "handle_validation_error": True}) for tool in (
+        tools = [tool.model_copy(update={"func": validate_template_input(tool.func), "handle_validation_error": True}) if hasattr(tool, "model_copy") else tool for tool in (
             self.component_lookup_tool, self.assembly_planner_tool, self.material_mapper_tool,
         )]
 
@@ -771,6 +1185,11 @@ class ConfigurationAgent:
             f"Available materials: {json.dumps(state.get('materials', [])[:100])}\n"
             f"Approved component manifest: {json.dumps(manifest)}"
             f"\nValidated renderer input schema: {json.dumps(CandidateJewelryDesign.model_json_schema())}"
+            f"\nAccepted requirements brief (customer choices; do not invent mappings): {json.dumps(state.get('requirements_brief'))}\n"
+            "For a ring, include ring_size only when a supported US size from 3-13 is confirmed. A physical inner diameter in millimeters is not a US ring size; ask for an approved conversion or a US size instead of converting it.\n"
+            "For a bracelet, include bracelet_diameter_mm only when a supported 50-80 mm diameter is confirmed.\n"
+            "The supported 3D template uses round 5.3 mm gemstones, 2.0 mm band width, 2.5 mm band thickness, and four prongs.\n"
+            "Use only tools required to satisfy this request. Do not force every tool."
         )
         response = run_react_agent(
             model=self.model,
@@ -778,7 +1197,6 @@ class ConfigurationAgent:
             system_prompt=THREE_D_SYSTEM_PROMPT,
             user_message=HumanMessage(content=evidence_prompt),
             agent_name="jewelry_3d",
-            response_format=InterpretationResult,
             max_iterations=4,
         )
         messages = response.get("messages", [])
@@ -819,7 +1237,7 @@ class ConfigurationAgent:
         if isinstance(result, dict):
             result = InterpretationResult.model_validate(result)
         if not isinstance(result, InterpretationResult):
-            raise RuntimeError("3D ReAct agent did not return a structured InterpretationResult.")
+            result = _parse_final_interpretation(messages)
         if result.route == "clarification":
             draft = {**(state.get("current_design") or {}), **(result.draft or {})}
             draft.pop("awaiting_confirmation", None)
@@ -840,7 +1258,161 @@ class ConfigurationAgent:
             if isinstance(state.get("result"), dict)
             else state["result"]
         )
-        if result.route == "configuration" and result.design is not None:
+        # Explicit inventory questions must use Validation V2's catalog and
+        # deterministic inventory checks, even when supervisor fallback routed
+        # the turn through the Database or Requirements specialist.
+        inventory_case = focused_inventory_case_from_request(
+            str(state.get("question", "")), state.get("requirements_brief"),
+        )
+        if inventory_case is not None:
+            if self.model is None or self.database_evidence_provider is None:
+                result = InterpretationResult(
+                    route="clarification",
+                    clarification=(
+                        "I couldn't complete the focused inventory validation because the "
+                        "Validation Agent or its approved database evidence provider is unavailable."
+                    ),
+                    missing_fields=["validation_agent", "inventory_evidence"],
+                )
+                logger.warning(
+                    "event=validation_v2.inventory.unavailable request=%s model_available=%s database_provider_available=%s",
+                    request_log_id.get(), self.model is not None,
+                    self.database_evidence_provider is not None,
+                )
+                return {**state, "result": result, "validation_decision": None}
+
+            logger.info(
+                "event=validation_v2.inventory.started request=%s scope=focused catalog_count=%s requested_quantity=%s",
+                request_log_id.get(), len(inventory_case.catalog_requests),
+                inventory_case.inventory_request.components[0].quantity,
+            )
+            validation = run_validation_agent(
+                AgentState.model_validate(state), inventory_case, model=self.model,
+                database_provider=self.database_evidence_provider,
+            )
+            catalog_matches = []
+            inventory_details = []
+            for check in validation.decision.check_results:
+                if check.check.value == "catalog":
+                    catalog_matches.extend(
+                        f"{item.component_type} catalog: {item.status}"
+                        + (f" (ID {item.selected_component_id})" if item.selected_component_id else "")
+                        for item in check.catalog_matches
+                    )
+                elif check.check.value == "inventory":
+                    inventory_details.extend(
+                        f"{item.component_type} {item.component_id}: requested {item.requested_quantity}, "
+                        f"available {item.available_quantity}"
+                        for item in check.inventory_components
+                    )
+            if validation.decision.route.value == "technical_error":
+                message = (
+                    "The focused inventory check could not be completed because an evidence service failed. "
+                    "No stock determination was established."
+                )
+            else:
+                message = validation.customer_message
+                details = [*catalog_matches, *inventory_details]
+                if details:
+                    message = " ".join([message, *details])
+                message += " This is a focused inventory check; it does not approve the complete design."
+            result = InterpretationResult(
+                route="clarification",
+                clarification=message[:1800],
+                missing_fields=[
+                    check.check.value for check in validation.decision.check_results
+                    if check.status.value != "passed"
+                ],
+            )
+            trace = list(state.get("trace", []))
+            trace.append({
+                "stage": "validation_v2.focused_inventory",
+                "tool": "validation_agent_v2",
+                "status": validation.decision.route.value,
+            })
+            logger.info(
+                "event=validation_v2.inventory.completed request=%s route=%s approved=%s checks=%s",
+                request_log_id.get(), validation.decision.route.value,
+                validation.decision.approved,
+                ",".join(f"{item.check.value}:{item.status.value}" for item in validation.decision.check_results),
+            )
+            return {
+                **state, "result": result,
+                "validation_decision": validation.decision, "trace": trace,
+            }
+        if result.route == "requirements":
+            # Requirements has no catalog IDs or quantities. For preferences
+            # repeated explicitly in this turn, run a focused V2 catalog check.
+            # This scope cannot check stock or price, or approve a full design.
+            case = focused_catalog_case_from_brief(
+                state.get("question", ""), state.get("requirements_brief"),
+            )
+            if case is not None and self.model is not None and self.database_evidence_provider is not None:
+                logger.info(
+                    "event=validation_v2.focused.started request=%s scope=catalog request_count=%s",
+                    request_log_id.get(), len(case.catalog_requests),
+                )
+                focused = run_validation_agent(
+                    AgentState.model_validate(state), case, model=self.model,
+                    database_provider=self.database_evidence_provider,
+                )
+                check_details = []
+                for check in focused.decision.check_results:
+                    if check.check.value != "catalog":
+                        continue
+                    for match in check.catalog_matches:
+                        if match.status == "matched":
+                            check_details.append(
+                                f"{match.component_type.capitalize()} catalog match: {match.selected_component_id}."
+                            )
+                        elif match.status == "ambiguous":
+                            check_details.append(
+                                f"{match.component_type.capitalize()} catalog match is ambiguous; please choose from the returned candidates."
+                            )
+                        elif match.status == "not_found":
+                            check_details.append(
+                                f"No exact {match.component_type} catalog match was found for the confirmed attributes."
+                            )
+                if focused.decision.route.value == "technical_error":
+                    focused_summary = (
+                        "The focused catalog check could not be completed because an evidence service failed; "
+                        "no catalog determination was established."
+                    )
+                elif any(check.check.value == "catalog" and check.status.value == "failed"
+                         for check in focused.decision.check_results):
+                    focused_summary = (
+                        "The confirmed catalog attributes did not produce an exact match; "
+                        "no alternative was selected."
+                    )
+                else:
+                    focused_summary = focused.customer_message
+                result = result.model_copy(update={
+                    "answer": " ".join(filter(None, [
+                        result.answer, focused_summary, *check_details,
+                        "This was a focused catalog check only; the design has not been fully validated or approved.",
+                    ])),
+                })
+                trace = list(state.get("trace", []))
+                trace.append({
+                    "stage": "validation_v2.focused_catalog",
+                    "tool": "validation_agent_v2",
+                    "status": focused.decision.route.value,
+                })
+                logger.info(
+                    "event=validation_v2.focused.completed request=%s scope=catalog route=%s approved=%s",
+                    request_log_id.get(), focused.decision.route.value, focused.decision.approved,
+                )
+                return {
+                    **state, "result": result,
+                    "validation_decision": focused.decision, "trace": trace,
+                }
+            return state
+        validation_requested = bool(re.search(
+            r"\b(?:complete\s+)?(?:design\s+)?validation\b|\bvalidate\b|"
+            r"\bcheck\s+(?:the\s+)?(?:inventory|compatibility|price|budget)\b",
+            str(state.get("question", "")), re.IGNORECASE,
+        ))
+        if result.route == "configuration" and result.design is not None and not validation_requested:
             design = result.design
             if state.get("assembly") is not None:
                 assembly = AssemblyConfiguration.model_validate(state["assembly"])
@@ -859,14 +1431,7 @@ class ConfigurationAgent:
                     })
                     logger.info("Validation complete | request=%s step=3d.validation.completed outcome=insufficient_inventory", request_log_id.get())
                     return {**state, "result": result, "assembly": None}
-            unsupported = (
-                design.gemstone_shape != "round"
-                or design.gemstone_size_mm != 5.3
-                or design.band_width_mm != 2.0
-                or design.band_thickness_mm != 2.5
-                or design.prong_count != 4
-            )
-            if unsupported:
+            if unsupported_template_fields(design) and not validation_requested:
                 result = result.model_copy(update={
                     "route": "clarification",
                     "clarification": (
@@ -877,7 +1442,7 @@ class ConfigurationAgent:
                 })
                 logger.info("Validation complete | request=%s step=3d.validation.completed outcome=unsupported_dimensions", request_log_id.get())
                 return {**state, "result": result, "assembly": None}
-        if result.route == "configuration" and result.design is not None and state.get("assembly") is None:
+        if result.route == "configuration" and result.design is not None and state.get("assembly") is None and not validation_requested:
             result = result.model_copy(update={
                 "route": "clarification",
                 "clarification": "A compatible 3D assembly could not be planned from the approved components.",
@@ -885,8 +1450,82 @@ class ConfigurationAgent:
             })
             logger.info("Validation complete | request=%s step=3d.validation.completed outcome=missing_assembly", request_log_id.get())
             return {**state, "result": result}
+
+        validation_requested = bool(re.search(
+            r"\b(?:complete\s+)?(?:design\s+)?validation\b|\bvalidate\b|"
+            r"\bcheck\s+(?:the\s+)?(?:inventory|compatibility|price|budget)\b",
+            str(state.get("question", "")), re.IGNORECASE,
+        ))
+        if (
+            validation_requested
+            and state.get("trusted_validation_inputs") is None
+            and result.route in {"configuration", "clarification"}
+            and self.model is not None
+        ):
+            # The brief is server session state. Hand off only accepted direct
+            # catalog fields and explicit quantities; unresolved IDs are filled
+            # only by the exact catalog evidence dependency in the orchestrator.
+            case = complete_case_from_requirements_brief(state.get("requirements_brief"))
+            if case is not None:
+                logger.info(
+                    "event=validation_v2.complete.started request=%s scope=complete checks=catalog,inventory,compatibility,adaptation,price",
+                    request_log_id.get(),
+                )
+                validation = run_validation_agent(
+                    AgentState.model_validate(state), case, model=self.model,
+                    database_provider=self.database_evidence_provider,
+                    pricing_provider=self.pricing_evidence_provider,
+                    three_d_provider=self.three_d_evidence_provider,
+                )
+                detail_lines = []
+                for check in validation.decision.check_results:
+                    detail = check.message or "No result was produced."
+                    if check.check.value == "catalog" and check.catalog_matches:
+                        match_details = []
+                        for match in check.catalog_matches:
+                            if match.status == "matched":
+                                match_details.append(f"{match.component_type} ID {match.selected_component_id} matched")
+                            else:
+                                match_details.append(f"{match.component_type} {match.status}")
+                        detail = "; ".join(match_details)
+                    elif check.check.value == "inventory" and check.inventory_components:
+                        component_details = [
+                            f"{item.component_type} {item.component_id}: requested {item.requested_quantity}, available {item.available_quantity}"
+                            for item in check.inventory_components
+                        ]
+                        detail = "; ".join(component_details)
+                    detail_lines.append(f"{check.check.value.capitalize()} - {check.status.value}: {detail}")
+                customer_detail = "Complete validation was not approved. " + " ".join(detail_lines)
+                result = InterpretationResult(
+                    route="clarification",
+                    clarification=(customer_detail[:1800] + " Approval remains withheld."),
+                    missing_fields=[
+                        check.check.value for check in validation.decision.check_results
+                        if check.status.value != "passed"
+                    ],
+                )
+                logger.info(
+                    "event=validation_v2.complete.completed request=%s route=%s approved=%s checks=%s",
+                    request_log_id.get(), validation.decision.route.value,
+                    validation.decision.approved,
+                    ",".join(f"{item.check.value}:{item.status.value}" for item in validation.decision.check_results),
+                )
+                return {**state, "result": result, "validation_decision": validation.decision}
         logger.info("Validation complete | request=%s step=3d.validation.completed outcome=%s", request_log_id.get(), result.route)
-        return {**state, "result": result}
+        if result.route != "configuration" or result.design is None or not validation_requested:
+            return {**state, "result": result}
+        validation = validate_supervisor_state(
+            AgentState.model_validate(state),
+            model=self.model,
+            database_provider=self.database_evidence_provider,
+            pricing_provider=self.pricing_evidence_provider,
+            three_d_provider=self.three_d_evidence_provider,
+        )
+        return {
+            **state,
+            "result": InterpretationResult.model_validate(validation.result),
+            "validation_decision": validation.decision,
+        }
 
     def invoke(
         self,
@@ -898,6 +1537,7 @@ class ConfigurationAgent:
         thread_id: str = "default",
         requirements_brief: dict[str, Any] | None = None,
         event_callback=None,
+        trusted_validation_inputs: TrustedValidationInputs | None = None,
     ) -> dict[str, Any]:
         self.last_request_succeeded = False
         self.last_request_error = None
@@ -910,6 +1550,7 @@ class ConfigurationAgent:
             "conversation_history": conversation_history or [],
             "question": question,
             "current_design": current_design,
+            "trusted_validation_inputs": trusted_validation_inputs,
             "inventory": inventory,
             "materials": materials,
             "result": None,

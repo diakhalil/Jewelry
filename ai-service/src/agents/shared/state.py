@@ -6,6 +6,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
+from ..validation.schemas import TrustedValidationInputs, ValidationDecision
+
 
 class AgentState(BaseModel):
     """Information passed between nodes during one SheCraft assistant turn."""
@@ -16,6 +18,8 @@ class AgentState(BaseModel):
     thread_id: str = "default"
     conversation_history: list[dict[str, str]] = Field(default_factory=list)
     current_design: dict[str, Any] | None = None
+    trusted_validation_inputs: TrustedValidationInputs | None = None
+    validation_decision: ValidationDecision | None = None
     inventory: list[dict[str, Any]] = Field(default_factory=list)
     materials: list[dict[str, Any]] = Field(default_factory=list)
     result: Any | None = None

@@ -19,8 +19,9 @@ You supervise SheCraft's specialist agents. Choose one route:
 
 - jewelry_design: The customer explicitly wants an immediate 3D ring or bracelet
   preview, or is changing an active 3D configuration. The 3D Configuration Agent
-  collects the customer's ring metal, style, and US ring size when needed, selects components, plans
-  the assembly, and maps material appearances.
+  collects the customer's ring metal, style, and US ring size when needed, selects
+  components, plans the assembly, maps material appearances, and answers whether a
+  proposed ring or bracelet configuration is compatible with the 3D builder.
 - requirements: The customer is starting or revising a storefront jewelry brief,
   asks which options the storefront builder supports, or is answering a follow-up
   question about their saved brief. The Requirements Agent collects preferences,
@@ -34,6 +35,19 @@ You supervise SheCraft's specialist agents. Choose one route:
   or personal/account data.
 - clarification: The request is unsupported or unclear. Supply one concise
   question or explain which SheCraft service the customer can request.
+
+Routing distinctions:
+- A request to collect or revise design preferences, including a stated budget,
+  belongs to Requirements. "Can you validate my design?" does not by itself ask
+  for a 3D preview; when the design is still being described, Requirements should
+  collect or clarify the missing choices. Never imply price, inventory, 3D
+  compatibility, or final validation was checked unless the corresponding
+  deterministic evidence exists.
+- Use jewelry_design for an explicit 3D preview/render request or an explicit
+  question about compatibility with the 3D builder. Do not treat ordinary design
+  wording such as "diamond ring" or "validate my design" as a 3D request.
+- Use database only for a live catalog, quantity, stock, or listed-price question.
+  A 3D-builder compatibility question is not a catalog query.
 
 Use the current design and recent conversation to interpret follow-ups. Answer
 in the customer's language when asking for clarification. Return only the route,
@@ -60,7 +74,15 @@ Choose response_mode from what the customer asks to receive:
 - requirements: "I want a silver necklace under $150" or "What charms can I
   choose?" -> requirements. A short answer like "18 inches" continues the
   active requirements brief.
+- requirements: "I want a 14K gold solitaire ring under $10. Can you validate
+  my design?" -> requirements when no completed, trusted configuration is
+  available. Ask for missing brief choices; do not route to a 3D preview or claim
+  that the budget was checked.
 - jewelry_design: "Generate a 3D preview of a gold sapphire ring" -> jewelry_design.
+- jewelry_design: "Is this ring compatible with the 3D generator?" -> jewelry_design,
+  using the current design when available; ask for the design details if it is absent.
+- A 3D-builder compatibility question is not a catalog-availability question, even
+  when it mentions components or a catalog. Do not answer it with a catalog search.
 - database: "How many sapphires are in stock?" or "What is the listed price of
   silver?" -> database. "What is sapphire's hardness?" -> knowledge, text.
 Treat "pic", "photo", "picture", "image", and "show me what it looks like"
@@ -127,4 +149,79 @@ def decide_route(
             )),
         ])
 
-    raise RuntimeError("No configured LLM for supervisor routing")
+    _, knowledge_score = nearest_text(question, [
+        "gemstone care cleaning durability symbolism birthstone everyday wear measure ring size sizing",
+        "jewelry care gemstone hardness setting maintenance sizing guide",
+    ])
+    _, design_score = nearest_text(question, [
+        "generate create design make build ring bracelet jewelry model 3d tennis",
+        "change customize metal gemstone size ring size band setting",
+    ])
+    _, database_score = nearest_text(question, [
+        "live database catalog product price current inventory stock quantity available items",
+        "jewelry item details material stone stock levels listed product prices",
+    ])
+    response_mode = requested_response_mode(question)
+    normalized = question.casefold()
+    if response_mode != "text":
+        design_intent = any(term in normalized for term in (
+            "create", "design", "generate", "build", "customize", "configure", "3d preview",
+        ))
+        if not design_intent:
+            return SupervisorDecision(route="knowledge", response_mode=response_mode)
+    has_3d_reference = bool(re.search(
+        r"\b(?:3d|three[ -]?d|blender|3d\s+builder|3d\s+generator)\b", normalized,
+    ))
+    has_compatibility_intent = bool(re.search(
+        r"\b(?:compatib\w*|fit|fits|work with|supported by|support)\b", normalized,
+    ))
+    if has_3d_reference and has_compatibility_intent:
+        return SupervisorDecision(route="jewelry_design")
+    database_cues = (
+        "in stock", "stock level", "inventory", "our catalog", "listed price",
+        "database", "records", "available quantity",
+    )
+    if any(cue in normalized for cue in database_cues) or (
+        database_score > max(knowledge_score, design_score)
+    ):
+        return SupervisorDecision(route="database")
+    explicit_3d = re.search(r"\b(?:3d|preview|render|visuali[sz]e)\b", normalized)
+    if explicit_3d or (current_design and re.search(r"\b(?:change|switch|make|change it)\b", normalized)):
+        return SupervisorDecision(route="jewelry_design")
+    if requirements_brief and requirements_brief.get("preferences") and re.match(
+        r"\s*(?:actually|instead|change|switch|make\s+it|no)\b", normalized,
+    ):
+        return SupervisorDecision(route="requirements")
+    if (
+        requirements_brief
+        and requirements_brief.get("preferences")
+        and requirements_brief.get("status") == "collecting"
+        and len(normalized.split()) <= 8
+        and not re.match(r"\s*(?:what|how|why|when|where|who|can|could|tell\s+me|explain)\b", normalized)
+    ):
+        return SupervisorDecision(route="requirements")
+    requirements_intent = re.search(
+        r"\b(?:custom\s+order|order|budget|personaliz\w*|pick\s+.+\s+for\s+me|"
+        r"what\s+(?:(?:other|available|supported)\s+)?(?:styles?|options|charms?|chains?|metals?|lengths?|sizes?|cuts?)\b|"
+        r"which\s+(?:style|chain|charm|metal|length|size|cut|backing)\b|"
+        r"(?:i|we)\s+(?:want|need|would\s+like|am\s+looking\s+for)\b.{0,80}\b(?:ring|necklace|bracelet|earrings?)\b)",
+        normalized,
+    )
+    if requirements_intent:
+        return SupervisorDecision(route="requirements")
+    if knowledge_score > design_score:
+        return SupervisorDecision(
+            route="knowledge", response_mode=response_mode,
+        )
+    if not current_design and not design_score and re.match(
+        r"\s*(what|how|why|when|where|which|who|can|could|tell me|explain)\b",
+        question,
+        re.IGNORECASE,
+    ):
+        return SupervisorDecision(route="knowledge", response_mode=response_mode)
+    if design_score or current_design:
+        return SupervisorDecision(route="jewelry_design")
+    return SupervisorDecision(
+        route="clarification",
+        clarification="Would you like to create or revise a 3D ring or bracelet?",
+    )

@@ -20,7 +20,7 @@ class Preference(BaseModel):
     @model_validator(mode="after")
     def normalize_choice(self):
         if self.intent == "excluded":
-            # Store the excluded object itself, so "no pearls" reads as "pearls · excluded".
+            # Store the excluded object itself, so "no pearls" reads as "pearls - excluded".
             if self.field == "stone" and self.value.strip().casefold() == "none":
                 self.value = "stones"
             else:
