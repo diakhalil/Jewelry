@@ -17,7 +17,7 @@ from agents.validation.contracts import (  # noqa: E402
 )
 from agents.validation.fingerprints import fingerprint_payload  # noqa: E402
 from agents.validation.schemas import EvidenceSource, ExpectedAssemblyComponent  # noqa: E402
-from agents.validation.three_d_provider import (  # noqa: E402
+from agents.validation.providers import (  # noqa: E402
     ThreeDAgentEvidenceProvider,
     ThreeDProviderConfigurationError,
     ThreeDProviderExecutionError,

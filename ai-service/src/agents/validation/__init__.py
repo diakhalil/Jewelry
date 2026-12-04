@@ -25,9 +25,9 @@ _EXPORTS = {
     "run_validation_agent": (".agent", "run_validation_agent"),
     "ValidationOrchestrator": (".orchestrator", "ValidationOrchestrator"),
     "orchestrate_validation": (".orchestrator", "orchestrate_validation"),
-    "BackendPricingEvidenceProvider": (".pricing_provider", "BackendPricingEvidenceProvider"),
-    "DatabaseAgentEvidenceProvider": (".database_provider", "DatabaseAgentEvidenceProvider"),
-    "ThreeDAgentEvidenceProvider": (".three_d_provider", "ThreeDAgentEvidenceProvider"),
+    "BackendPricingEvidenceProvider": (".providers", "BackendPricingEvidenceProvider"),
+    "DatabaseAgentEvidenceProvider": (".providers", "DatabaseAgentEvidenceProvider"),
+    "ThreeDAgentEvidenceProvider": (".providers", "ThreeDAgentEvidenceProvider"),
 }
 
 __all__ = list(_EXPORTS)

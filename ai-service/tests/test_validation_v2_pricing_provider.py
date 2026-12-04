@@ -15,7 +15,7 @@ from agents.validation.contracts import PricingRequest  # noqa: E402
 from agents.validation.decision import decide_validation  # noqa: E402
 from agents.validation.fingerprints import fingerprint_payload  # noqa: E402
 from agents.validation.pricing import validate_price_evidence  # noqa: E402
-from agents.validation.pricing_provider import (  # noqa: E402
+from agents.validation.providers import (  # noqa: E402
     BackendPricingEvidenceProvider,
     PricingProviderConfigurationError,
     PricingProviderRequestError,

@@ -35,11 +35,15 @@ from ..validation.supervisor_adapter import (
     validate_supervisor_state,
 )
 from ..validation.agent import run_validation_agent
-from ..validation.providers import DatabaseEvidenceProvider, PricingEvidenceProvider, ThreeDEvidenceProvider
+from ..validation.providers import (
+    BackendPricingEvidenceProvider,
+    DatabaseAgentEvidenceProvider,
+    DatabaseEvidenceProvider,
+    PricingEvidenceProvider,
+    ThreeDAgentEvidenceProvider,
+    ThreeDEvidenceProvider,
+)
 from ..validation.schemas import TrustedValidationInputs
-from ..validation.database_provider import DatabaseAgentEvidenceProvider
-from ..validation.pricing_provider import BackendPricingEvidenceProvider
-from ..validation.three_d_provider import ThreeDAgentEvidenceProvider
 
 AI_SERVICE_ROOT = Path(__file__).resolve().parents[3]
 DOTENV_PATHS = (AI_SERVICE_ROOT / ".env", AI_SERVICE_ROOT.parent / ".env")

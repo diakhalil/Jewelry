@@ -18,7 +18,7 @@ from agents.validation.contracts import (  # noqa: E402
     DatabaseInventoryRequest,
     CatalogLookupRequest,
 )
-from agents.validation.database_provider import (  # noqa: E402
+from agents.validation.providers import (  # noqa: E402
     DatabaseAgentEvidenceProvider,
     DatabaseProviderConfigurationError,
     DatabaseProviderExecutionError,
