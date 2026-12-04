@@ -33,6 +33,8 @@ async function main() {
   async function verify(result, count, color) {
     assert.equal(result.design.count, count);
     assert.equal(result.design.color, color);
+    assert.equal(result.design.size, 8.5);
+    assert.equal(result.assembly.ring_size, 8.5);
     const response = await fetch(base + "/models/" + result.design.id);
     const { scene } = await new GLTFLoader().parseAsync(await response.arrayBuffer(), "");
     const gems = [];
@@ -53,7 +55,10 @@ async function main() {
     assert.match((await say("Rose gold")).answer, /color/i);
     assert.match((await say("Pink")).answer, /How many/i);
     assert.match((await say("20 stones")).answer, /size/i);
-    assert.match((await say("US size 7")).answer, /Shall I generate/i);
+    const invalidSize = await say("8.25");
+    assert.match(invalidSize.answer, /what US ring size/i);
+    assert.equal(invalidSize.design, undefined);
+    assert.match((await say("8.5")).answer, /US size 8\.5\. Shall I generate/i);
     const pink = await verify(await say("Generate it"), 20, "pink");
     assert.match((await say("change the diamond color and add more diamonds")).answer, /color/i);
     assert.match((await say("Blue")).answer, /How many/i);

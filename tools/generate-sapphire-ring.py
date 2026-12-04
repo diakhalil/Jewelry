@@ -167,20 +167,29 @@ def create_gem(material):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--kind", choices=("ring", "bracelet"), default="ring")
-    parser.add_argument("--metal", choices=METALS, default="gold")
+    parser.add_argument("--metal", choices=METALS)
     parser.add_argument("--gem", choices=(*GEMS, "none"))
     parser.add_argument("--output", type=Path, default=OUTPUT)
-    parser.add_argument("--style", choices=("solitaire", "tennis", "plain"), default="solitaire")
+    parser.add_argument("--style", choices=("solitaire", "tennis", "plain"))
     parser.add_argument("--color", choices=DIAMOND_COLORS, default="white")
     parser.add_argument("--count", type=int, default=20)
     parser.add_argument("--size", type=float)
     parser.add_argument("--diameter", type=float, default=60)
     parser.add_argument("--appearance", type=json.loads)
-    args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else [])
+    custom_preview = "--" in sys.argv
+    args = parser.parse_args(sys.argv[sys.argv.index("--") + 1:] if custom_preview else [])
+    if custom_preview and args.kind == "ring":
+        if not all((args.metal, args.style, args.gem)):
+            parser.error("Provide the customer's ring metal, style, and gemstone choice.")
+    else:
+        args.metal = args.metal or "gold"
+        args.style = args.style or "solitaire"
     if args.style == "tennis" and not 8 <= args.count <= 32:
         parser.error("Tennis stone count must be 8–32.")
     if args.kind == "bracelet" and not 50 <= args.diameter <= 80:
         parser.error("Bracelet inner diameter must be 50–80 mm.")
+    if custom_preview and args.kind == "ring" and args.size is None:
+        parser.error("Provide the customer's US ring size with --size.")
     if args.size is not None and (not 3 <= args.size <= 13 or args.size * 2 % 1):
         parser.error("Use a US ring size from 3 to 13, in half-size increments.")
     gem = args.gem or ("sapphire" if args.kind == "ring" else "none")

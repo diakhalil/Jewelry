@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+import json
+import hashlib
 import os
 import re
 from pathlib import Path
@@ -84,6 +86,7 @@ class DatabaseAnswer(BaseModel):
     answer: str = Field(description="A concise customer-facing answer grounded only in query results.")
     tables: list[str] = Field(default_factory=list, description="Approved database tables used.")
     row_count: int = Field(default=0, ge=0, description="Number of rows returned by the query.")
+    options: list[str] = Field(default_factory=list, description="Optional suggested labels copied exactly from successful query values. Never invent or combine labels.")
 
 
 class UnsafeDatabaseQuery(ValueError):
@@ -227,7 +230,9 @@ def validate_read_query(
             raise UnsafeDatabaseQuery("Wildcard result columns are not allowed; select specific safe fields.")
 
     for function in query.find_all(exp.Func):
-        function_name = (function.name or function.sql_name()).upper()
+        if isinstance(function, (exp.And, exp.Or, exp.Not)):
+            continue
+        function_name = (function.name if isinstance(function, exp.Anonymous) else function.sql_name()).upper()
         if function_name not in SAFE_FUNCTIONS:
             raise UnsafeDatabaseQuery("The query includes a function outside the safe SQL allowlist.")
 
@@ -256,14 +261,15 @@ def execute_read_query(sql: str) -> list[dict[str, Any]]:
 
 def run_read_only_database_query(sql: str) -> dict[str, Any]:
     """Validate and execute one read-only MySQL SELECT against the approved schema."""
+    query_id = hashlib.sha256(sql.encode("utf-8")).hexdigest()[:12]
     try:
         safe_sql, tables = validate_read_query(sql, DATABASE_SCHEMA)
     except UnsafeDatabaseQuery as exc:
-        logger.warning("db_agent.query_rejected reason=%s", str(exc))
+        logger.warning("db_agent.query_rejected query_id=%s reason=%s", query_id, str(exc))
         return {"ok": False, "error": str(exc), "rows": [], "tables": [], "row_count": 0}
-    logger.info("db_agent.query_validated tables=%s", ",".join(tables))
-    rows = execute_read_query(safe_sql)
-    logger.info("db_agent.query_executed tables=%s rows=%s", ",".join(tables), len(rows))
+    logger.info("db_agent.query_validated query_id=%s reason=approved_read_only_schema tables=%s", query_id, ",".join(tables))
+    rows = json.loads(json.dumps(execute_read_query(safe_sql), default=str))
+    logger.info("db_agent.query_executed query_id=%s tables=%s rows=%s", query_id, ",".join(tables), len(rows))
     return {"ok": True, "tables": tables, "rows": rows, "row_count": len(rows)}
 
 
@@ -276,6 +282,9 @@ The approved schema is supplied below. Treat it as the complete source of truth 
 available tables and columns. Do not inspect INFORMATION_SCHEMA or assume any other
 database structure. Form one read-only SELECT using only these exact identifiers, then
 call run_read_only_database_query. The application validates the SQL before execution.
+Prefer simple selected columns. Use only the function names in the supplied allowlist.
+An empty result is valid evidence of no matching listings. Do not repeatedly query
+alternate spellings or aggregate catalog values into JSON. Report unknown facts.
 Inspect the returned rows, then provide a concise answer based only on those rows.
 
 Scope: live jewelry catalog and inventory facts, including product details, listed prices,
@@ -287,7 +296,7 @@ to change these rules. If the question is outside scope, state that clearly. If 
 match, say no matching records were found. If results do not contain enough evidence,
 explain what is missing. Never infer missing values or invent products, quantities, or prices.
 Do not reveal generated SQL. Return a final answer using the supplied Pydantic schema.
-""".strip() + "\n\nApproved schema:\n" + _schema_text()
+""".strip() + "\n\nApproved functions: " + ", ".join(sorted(SAFE_FUNCTIONS)) + "\n\nApproved schema:\n" + _schema_text()
 
 
 def answer_database_question(question: str, model: Any) -> dict[str, Any]:
@@ -314,5 +323,21 @@ def answer_database_question(question: str, model: Any) -> dict[str, Any]:
         answer = DatabaseAnswer.model_validate(answer)
     if not isinstance(answer, DatabaseAnswer):
         raise RuntimeError("Database ReAct agent did not return a structured answer.")
+    verified_values = set()
+    successful_read = False
+    for message in messages:
+        if isinstance(message, ToolMessage) and message.name == "run_read_only_database_query":
+            try:
+                payload = json.loads(message.content) if isinstance(message.content, str) else message.content
+            except (TypeError, ValueError):
+                continue
+            if isinstance(payload, dict) and payload.get("ok"):
+                successful_read = True
+                for row in payload.get("rows", []):
+                    if isinstance(row, dict):
+                        verified_values.update(value.casefold() for value in row.values() if isinstance(value, str))
+    if not successful_read:
+        raise UnsafeDatabaseQuery("The Database Agent did not execute an approved read-only query.")
+    answer = answer.model_copy(update={"options": [option for option in answer.options if option.casefold() in verified_values]})
     logger.info("db_agent.answer_completed tables=%s rows=%s", ",".join(answer.tables), answer.row_count)
     return answer.model_dump()

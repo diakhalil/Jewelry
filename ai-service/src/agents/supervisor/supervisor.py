@@ -6,10 +6,12 @@ import json
 import re
 from typing import Any, Literal
 
+from langchain_core.messages import HumanMessage, SystemMessage
 from pydantic import BaseModel
 from sklearn.feature_extraction.text import TfidfVectorizer
 
 from ..shared.react import agent_callbacks
+from ..shared.provider import invoke_provider
 
 
 SUPERVISOR_SYSTEM_PROMPT = """
@@ -17,9 +19,10 @@ You supervise SheCraft's specialist agents. Choose one route:
 
 - jewelry_design: The customer explicitly wants an immediate 3D ring or bracelet
   preview, or is changing an active 3D configuration. The 3D Configuration Agent
-  selects components, plans the assembly, and maps material appearances.
+  collects the customer's ring metal, style, and US ring size when needed, selects components, plans
+  the assembly, and maps material appearances.
 - requirements: The customer is starting or revising a storefront jewelry brief,
-  asks which catalog styles/options are available, or is answering a follow-up
+  asks which options the storefront builder supports, or is answering a follow-up
   question about their saved brief. The Requirements Agent collects preferences,
   checks required fields and consistency, and offers verified options. It does
   not render, order, or promise stock.
@@ -36,6 +39,15 @@ Use the current design and recent conversation to interpret follow-ups. Answer
 in the customer's language when asking for clarification. Return only the route,
 response mode, and any customer-facing clarification. Do not invent stock,
 component IDs, measurements, or assets.
+Route an answer to a pending 3D ring design question (such as "silver", "plain", or "8.5")
+to jewelry_design so the specialist can continue that preview. A request to learn
+how to measure or convert a ring size goes to knowledge.
+When a saved requirements brief has a pending option_field, interpret a short
+selection using that brief's options and recent conversation. Continue requirements
+for its gemstone, lab-grown color, metal, cut, or style selections. A complete
+storefront brief also stays with requirements for revisions. Select jewelry_design
+only for an explicit request to render or revise a 3D preview, or a reply to an
+active current_design. A ring design preference alone does not request a render.
 
 Choose response_mode from what the customer asks to receive:
 - text: a written factual answer with no picture requested. Example: "How do I
@@ -103,80 +115,16 @@ def decide_route(
 ) -> SupervisorDecision:
     if model is not None:
         structured = model.with_structured_output(SupervisorDecision).with_config(
-            {"callbacks": agent_callbacks("supervisor")}
+            {"callbacks": agent_callbacks("supervisor"), "metadata": {"shecraft_agent": "supervisor"}}
         )
-        return structured.invoke(
-            f"{SUPERVISOR_SYSTEM_PROMPT}\nLive request: {question}"
-            f"\nCurrent design: {json.dumps(current_design)}"
-            f"\nSaved customer requirements brief: {json.dumps(requirements_brief)}"
-            f"\nRecent conversation: {json.dumps(conversation_history)}"
-        )
+        return invoke_provider(structured, [
+            SystemMessage(content=SUPERVISOR_SYSTEM_PROMPT),
+            HumanMessage(content=(
+                f"Live request: {question}"
+                f"\nCurrent design: {json.dumps(current_design)}"
+                f"\nSaved customer requirements brief: {json.dumps(requirements_brief)}"
+                f"\nRecent conversation: {json.dumps(conversation_history)}"
+            )),
+        ])
 
-    _, knowledge_score = nearest_text(question, [
-        "gemstone care cleaning durability symbolism birthstone everyday wear measure ring size sizing",
-        "jewelry care gemstone hardness setting maintenance sizing guide",
-    ])
-    _, design_score = nearest_text(question, [
-        "generate create design make build ring bracelet jewelry model 3d tennis",
-        "change customize metal gemstone size ring size band setting",
-    ])
-    _, database_score = nearest_text(question, [
-        "live database catalog product price current inventory stock quantity available items",
-        "jewelry item details material stone stock levels listed product prices",
-    ])
-    response_mode = requested_response_mode(question)
-    normalized = question.casefold()
-    if response_mode != "text":
-        design_intent = any(term in normalized for term in (
-            "create", "design", "generate", "build", "customize", "configure", "3d preview",
-        ))
-        if not design_intent:
-            return SupervisorDecision(route="knowledge", response_mode=response_mode)
-    database_cues = (
-        "in stock", "stock level", "inventory", "our catalog", "listed price",
-        "database", "records", "available quantity",
-    )
-    if any(cue in normalized for cue in database_cues) or (
-        database_score > max(knowledge_score, design_score)
-    ):
-        return SupervisorDecision(route="database")
-    explicit_3d = re.search(r"\b(?:3d|preview|render|visuali[sz]e)\b", normalized)
-    if explicit_3d or (current_design and re.search(r"\b(?:change|switch|make|change it)\b", normalized)):
-        return SupervisorDecision(route="jewelry_design")
-    if requirements_brief and requirements_brief.get("preferences") and re.match(
-        r"\s*(?:actually|instead|change|switch|make\s+it|no)\b", normalized,
-    ):
-        return SupervisorDecision(route="requirements")
-    if (
-        requirements_brief
-        and requirements_brief.get("preferences")
-        and requirements_brief.get("status") == "collecting"
-        and len(normalized.split()) <= 8
-        and not re.match(r"\s*(?:what|how|why|when|where|who|can|could|tell\s+me|explain)\b", normalized)
-    ):
-        return SupervisorDecision(route="requirements")
-    requirements_intent = re.search(
-        r"\b(?:custom\s+order|order|budget|personaliz\w*|pick\s+.+\s+for\s+me|"
-        r"what\s+(?:(?:other|available|supported)\s+)?(?:styles?|options|charms?|chains?|metals?|lengths?|sizes?|cuts?)\b|"
-        r"which\s+(?:style|chain|charm|metal|length|size|cut|backing)\b|"
-        r"(?:i|we)\s+(?:want|need|would\s+like|am\s+looking\s+for)\b.{0,80}\b(?:ring|necklace|bracelet|earrings?)\b)",
-        normalized,
-    )
-    if requirements_intent:
-        return SupervisorDecision(route="requirements")
-    if knowledge_score > design_score:
-        return SupervisorDecision(
-            route="knowledge", response_mode=response_mode,
-        )
-    if not current_design and not design_score and re.match(
-        r"\s*(what|how|why|when|where|which|who|can|could|tell me|explain)\b",
-        question,
-        re.IGNORECASE,
-    ):
-        return SupervisorDecision(route="knowledge", response_mode=response_mode)
-    if design_score or current_design:
-        return SupervisorDecision(route="jewelry_design")
-    return SupervisorDecision(
-        route="clarification",
-        clarification="Would you like to create or revise a 3D ring or bracelet?",
-    )
+    raise RuntimeError("No configured LLM for supervisor routing")

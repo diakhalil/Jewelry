@@ -1,5 +1,6 @@
 {
   "version": 1,
+  "catalog_style_mappings": {"Aurora Band": "tennis"},
   "coordinate_system": {
     "units": "millimeters",
     "export_scale": "meters",

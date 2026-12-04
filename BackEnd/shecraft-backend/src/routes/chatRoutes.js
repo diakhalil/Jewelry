@@ -92,7 +92,7 @@ async function askAssistant(question, currentDesign, conversationHistory, thread
   const response = await fetch(`${threeDBaseUrl}/v1/assistant/chat/stream`, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-Request-ID": requestId },
-    signal: AbortSignal.any([signal, AbortSignal.timeout(45_000)]),
+    signal: AbortSignal.any([signal, AbortSignal.timeout(120_000)]),
     body: JSON.stringify({
       question,
       current_design: currentDesign,
@@ -201,6 +201,10 @@ router.post("/", async (req, res) => {
       previous?.requirementsBrief,
       (event) => sendEvent({ type: "activity", event }),
     );
+    if (["requirements", "knowledge", "database"].includes(interpretation.route) &&
+        (typeof interpretation.answer !== "string" || !interpretation.answer.trim())) {
+      throw new Error("The specialist returned an empty response.");
+    }
     for (const event of interpretation.trace ?? []) {
       log(requestId, event.stage, event);
       if (stream) {
@@ -214,7 +218,7 @@ router.post("/", async (req, res) => {
     if (interpretation.route === "requirements") {
       const brief = interpretation.requirements_brief ?? interpretation.draft ?? previous?.requirementsBrief ?? null;
       const result = {
-        answer: interpretation.answer || "I've updated your jewelry design brief.",
+        answer: interpretation.answer,
         sources: [],
         responseMode: "text",
         conversationId,
@@ -231,7 +235,7 @@ router.post("/", async (req, res) => {
       failureStep = "rag";
       progress("Searching the jewelry guides…");
       const result = {
-        answer: interpretation.answer || "I couldn't find a grounded answer in the jewelry guides.",
+        answer: interpretation.answer,
         sources: formatRagSources(interpretation.sources),
         responseMode: interpretation.response_mode || "text",
       };
@@ -246,7 +250,7 @@ router.post("/", async (req, res) => {
       failureStep = "database";
       progress("Checking the live jewelry database…");
       const result = {
-        answer: interpretation.answer || "I couldn't find matching records in the database.",
+        answer: interpretation.answer,
         sources: formatDatabaseSources(interpretation.sources),
         responseMode: "text",
         conversationId,
@@ -306,7 +310,6 @@ router.post("/", async (req, res) => {
     log(requestId, "chat.failed", {
       step: code === "UNSUPPORTED_DESIGN" ? "design.validation" : failureStep,
       code, elapsedMs: Date.now() - started,
-      reason: error.message.split("\n")[0].slice(0, 250),
     });
     let message = failureStep === "assistant"
       ? "The SheCraft assistant could not process the request. Check the Python service logs for details."
@@ -327,7 +330,7 @@ router.post("/", async (req, res) => {
     if (code === "RAG_SERVICE_UNAVAILABLE") {
       message = "The jewelry guide service is unavailable. Start the RAG API and check RAG_SERVICE_URL in ai-service/.env.";
     }
-    if (design) {
+    if (design && code !== "UNSUPPORTED_DESIGN") {
       message = "The 3D preview could not be generated. Try again and check the Blender logs if it persists.";
       if (code === "ENOENT") message = "Blender could not be found. Set BLENDER_PATH in the backend and restart it.";
       if (code === "DESIGN_BUSY") message = "Blender is busy with other previews. Try again in a moment.";

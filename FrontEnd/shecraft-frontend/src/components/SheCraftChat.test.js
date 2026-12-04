@@ -31,6 +31,12 @@ function openChat() {
   return launcher;
 }
 
+test("opens with an empty conversation without requesting an assistant reply", () => {
+  openChat();
+  expect(screen.getByLabelText("Chat conversation").textContent).toBe("");
+  expect(askSheCraft).not.toHaveBeenCalled();
+});
+
 test("sends a suggested question and shows an answer with sources", async () => {
   askSheCraft.mockResolvedValue({
     answer: "Sizing guide response [T1]",
@@ -44,7 +50,7 @@ test("sends a suggested question and shows an answer with sources", async () => 
   fireEvent.change(input, { target: { value: question } });
   fireEvent.click(screen.getByRole("button", { name: "Send message" }));
   expect(screen.getByRole("status")).toHaveTextContent("Sending your request");
-  expect(askSheCraft).toHaveBeenCalledWith(question, expect.any(AbortSignal), expect.any(Function), null, expect.any(Function));
+  expect(askSheCraft).toHaveBeenCalledWith(question, expect.any(AbortSignal), expect.any(Function), null);
   expect(await screen.findByText("Sizing guide response [T1]")).toBeVisible();
   expect(screen.getByText("Sources (1)")).toBeVisible();
   expect(screen.getByText("T1 · Sizing guide.pdf · p. 2")).toBeInTheDocument();
@@ -104,7 +110,7 @@ test("shows a generation stage and links to the finished preview", async () => {
   const input = screen.getByRole("textbox", { name: "Your jewelry question" });
   fireEvent.change(input, { target: { value: "Make a silver bracelet" } });
   fireEvent.click(screen.getByRole("button", { name: "Send message" }));
-  expect(screen.getByRole("status")).toHaveTextContent("Generating your bracelet");
+  expect(screen.getByRole("status")).toHaveTextContent("Creating your 3D jewelry");
   await act(async () => complete({
     answer: "Your silver bracelet is ready to preview in 3D.",
     sources: [],
@@ -133,6 +139,6 @@ test("keeps the design conversation and sends the customer's choice", async () =
   fireEvent.click(await screen.findByRole("button", { name: "Pink" }));
   expect(await screen.findByText("How many stones would you like?")).toBeVisible();
   expect(askSheCraft).toHaveBeenLastCalledWith(
-    "Pink", expect.any(AbortSignal), expect.any(Function), "conversation-1", expect.any(Function)
+    "Pink", expect.any(AbortSignal), expect.any(Function), "conversation-1"
   );
 });

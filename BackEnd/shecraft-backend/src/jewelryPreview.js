@@ -54,6 +54,18 @@ function previewModel(id) {
 }
 
 async function generatePreview(id, design, { assembly, signal, log, progress }) {
+  const { kind, metal, gem } = design;
+  const ringSize = assembly?.ring_size ?? design.ring_size ?? design.size;
+  if (kind === "ring" && (!metal || !design.style || !gem)) {
+    const error = new Error("Choose a ring metal and style before generating a preview.");
+    error.code = "UNSUPPORTED_DESIGN";
+    throw error;
+  }
+  if (kind === "ring" && (!Number.isFinite(ringSize) || ringSize < 3 || ringSize > 13 || (ringSize * 2) % 1 !== 0)) {
+    const error = new Error("A US ring size from 3 to 13 in half-size increments is required.");
+    error.code = "UNSUPPORTED_DESIGN";
+    throw error;
+  }
   if (activeExports >= maxConcurrentExports) {
     const error = new Error("All Blender workers are busy");
     error.code = "DESIGN_BUSY";
@@ -62,7 +74,6 @@ async function generatePreview(id, design, { assembly, signal, log, progress }) 
   activeExports++;
   let folder;
   try {
-    const { kind, metal, gem } = design;
     folder = await mkdtemp(join(tmpdir(), "shecraft-design-"));
     const filename = join(folder, "preview.glb");
     const blender = await blenderExecutable();
@@ -80,7 +91,7 @@ async function generatePreview(id, design, { assembly, signal, log, progress }) 
       "--", "--kind", kind, "--metal", metal, "--gem", gem, "--output", filename,
       "--style", design.style ?? "solitaire", "--color", design.diamond_color ?? design.color ?? "white",
       "--count", String(design.stone_count ?? design.count ?? 20),
-      "--size", String(assembly?.ring_size ?? design.ring_size ?? design.size ?? 7),
+      ...(kind === "ring" ? ["--size", String(ringSize)] : []),
       "--diameter", String(assembly?.bracelet_diameter_mm ?? design.bracelet_diameter_mm ?? design.diameter ?? 60),
       ...appearance,
     ], signal, log);
@@ -104,7 +115,7 @@ async function generatePreview(id, design, { assembly, signal, log, progress }) 
         ...design,
         count: design.stone_count ?? design.count,
         color: design.diamond_color ?? design.color,
-        size: design.ring_size ?? design.size,
+        size: kind === "ring" ? ringSize : undefined,
         diameter: design.bracelet_diameter_mm ?? design.diameter,
         id,
         title: title.charAt(0).toUpperCase() + title.slice(1),

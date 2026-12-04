@@ -29,8 +29,14 @@ async function main() {
     for (let step = 0; step < 10; step++) {
       const result = events.at(-1);
       if (!result.options) return events;
-      const answer = result.options.includes("Generate it") ? "Generate it" :
+      const asksForRingSize = /what US ring size/i.test(result.answer);
+      if (asksForRingSize) {
+        assert.equal(result.design, undefined);
+        assert(!events.some(event => event.message?.startsWith("Generating your")));
+      }
+      const answer = asksForRingSize ? "8.5" : result.options.includes("Generate it") ? "Generate it" :
         result.options.includes("Solitaire") ? "Solitaire" : result.options[0];
+      assert(answer, `No test reply for clarification: ${result.answer}`);
       const next = await askTurn(answer, result.conversationId);
       events = [...events.filter(event => event.type !== "result"), ...next];
     }
@@ -53,8 +59,12 @@ async function main() {
       assert(result.requestId);
       const route = events.find(event => event.type === "trace" && event.stage === "supervisor.route");
       assert.equal(route?.route, "jewelry_design");
-      assert(["3d_local", "3d_react"].includes(route.next));
+      assert.equal(route.next, "jewelry_3d_agent");
       assert(events.filter(event => event.type === "trace").every(event => event.requestId));
+      if (result.design.kind === "ring") {
+        assert.equal(result.design.size, command.includes("US size 8") ? 8 : 8.5);
+        assert.equal(result.assembly.ring_size, result.design.size);
+      }
       const response = await fetch(base + "/models/" + result.design.id);
       assert.equal(response.status, 200);
       const buffer = await response.arrayBuffer();
@@ -73,7 +83,7 @@ async function main() {
       console.log("PASS", command, count + " meshes", buffer.byteLength + " bytes");
     }
     const concurrent = await Promise.all([
-      ask("Make a silver ring"), ask("Make a gold bracelet"), ask("Make a ruby ring"),
+      ask("Make a plain silver ring US size 8.5"), ask("Make a gold bracelet"), ask("Make a gold ruby ring US size 8.5"),
     ]);
     const outcomes = concurrent.map(events => events.at(-1));
     assert.equal(outcomes.filter(event => event.type === "result").length, 2);

@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, Check, CircleX, LoaderCircle, MessageCircle, Send, Sparkles, X } from "lucide-react";
+import { ArrowUpRight, MessageCircle, Send, X } from "lucide-react";
 import { Link } from "react-router-dom";
 import { askSheCraft } from "../api/chat";
 import "../styles/chat.css";
@@ -10,77 +10,6 @@ const timeFormat = new Intl.DateTimeFormat(undefined, {
 });
 const maxQuestionLength = 1000;
 const ragApiUrl = (process.env.REACT_APP_RAG_API_URL || "http://localhost:8000").replace(/\/$/, "");
-const activityLabels = {
-  input_guard: "Checking your request",
-  supervisor: "Choosing a SheCraft specialist",
-  jewelry_3d_agent: "Planning your 3D design",
-  rag_agent: "Searching the jewelry guides",
-  database_agent: "Checking the live catalog",
-  requirements_agent: "Updating your design brief",
-  validation: "Validating the result",
-  output_guard: "Checking the final response",
-  customer_requirements: "Reviewing your design preferences",
-  requirements_tools: "Checking available options",
-  requirements_output: "Preparing your design brief",
-  gemstone_knowledge: "Searching the jewelry guides",
-};
-const toolLabels = {
-  component_3d_library_lookup: "Finding compatible 3D components",
-  modular_3d_assembly_planner: "Planning the 3D assembly",
-  material_gem_appearance_mapper: "Preparing gemstone and metal appearance",
-  lookup_supported_options: "Checking supported choices",
-  check_required_fields: "Checking which details are needed",
-  check_preference_consistency: "Checking your choices for conflicts",
-  run_read_only_database_query: "Querying the live catalog",
-  retrieve_jewelry_guides: "Retrieving guide information",
-};
-
-function activityLabel(event) {
-  if (event.kind === "progress") return event.name;
-  if (event.kind === "tool") return toolLabels[event.name] || "Using a SheCraft tool";
-  return activityLabels[event.name] || "Working on your request";
-}
-
-function ActivityTimeline({ items, activeLabel, compact = false, failed = false }) {
-  const visibleItems = items.slice(-5);
-  const completedCount = items.filter((item) => item.status === "completed").length;
-  const activeAlreadyListed = visibleItems.some(
-    (item) => item.status === "active" && activityLabel(item) === activeLabel,
-  );
-  return (
-    <section className={`sc-chat-activity${compact ? " sc-chat-activity--compact" : ""}`} aria-live="polite">
-      <header className="sc-chat-activity-header">
-        <span className="sc-chat-activity-icon"><Sparkles size={15} aria-hidden="true" /></span>
-        <div>
-          <strong>{activeLabel ? "SheCraft is working" : failed ? "Couldn't complete this request" : "Request complete"}</strong>
-          <span>{activeLabel || (failed ? "Review the last activity before trying again" : `${completedCount || items.length} steps completed`)}</span>
-        </div>
-      </header>
-      {activeLabel && <div className="sc-chat-activity-bar" aria-hidden="true"><span /></div>}
-      <ol className="sc-chat-activity-list">
-        {visibleItems.map((item) => (
-          <li className={`sc-chat-activity-step sc-chat-activity-step--${item.status}`} key={item.id}>
-            <span className="sc-chat-activity-marker">
-              {item.status === "active"
-                ? <LoaderCircle size={13} className="sc-chat-activity-spin" aria-hidden="true" />
-                : item.status === "failed"
-                  ? <CircleX size={13} aria-hidden="true" />
-                  : <Check size={13} aria-hidden="true" />}
-            </span>
-            <span>{activityLabel(item)}</span>
-          </li>
-        ))}
-        {activeLabel && !activeAlreadyListed && (
-          <li className="sc-chat-activity-step sc-chat-activity-step--active" key="current-activity">
-            <span className="sc-chat-activity-marker"><LoaderCircle size={13} className="sc-chat-activity-spin" aria-hidden="true" /></span>
-            <span>{activeLabel}</span>
-          </li>
-        )}
-      </ol>
-    </section>
-  );
-}
-
 function ChatMessage({ message, onPreview }) {
   const isAssistant = message.role === "assistant";
 
@@ -91,12 +20,6 @@ function ChatMessage({ message, onPreview }) {
         <time dateTime={message.time.toISOString()}>{timeFormat.format(message.time)}</time>
       </div>
       <p>{message.text}</p>
-      {message.activity?.length > 0 && (
-        <details className="sc-chat-activity-details">
-          <summary>What SheCraft did · {message.activity.length} steps</summary>
-          <ActivityTimeline items={message.activity} compact />
-        </details>
-      )}
       {message.design && (
         <Link
           className="sc-button sc-chat-preview"
@@ -164,9 +87,6 @@ export default function SheCraftChat() {
   const [progress, setProgress] = useState("");
   const [failure, setFailure] = useState(null);
   const [conversationId, setConversationId] = useState(null);
-  const [activityItems, setActivityItems] = useState([]);
-  const activityRef = useRef([]);
-  const activityId = useRef(0);
   const isPending = Boolean(progress);
   const launcherRef = useRef(null);
   const dialogRef = useRef(null);
@@ -184,40 +104,11 @@ export default function SheCraftChat() {
   }, [isOpen, messages, progress, failure]);
 
   function recordProgress(message) {
-    setProgress(message);
-    const next = [
-      ...activityRef.current.map((item) => item.kind === "progress" && item.status === "active"
-        ? { ...item, status: "completed" }
-        : item),
-      { id: `progress-${++activityId.current}`, kind: "progress", name: message, status: "completed" },
-    ];
-    activityRef.current = next;
-    setActivityItems(next);
-  }
-
-  function recordActivity(event) {
-    if (!event?.kind || event.kind === "model") return;
-    if (event.status === "started") setProgress(activityLabel(event));
-    if (event.status === "failed") setProgress("A step needs attention");
-    const key = `${event.kind}:${event.agent || ""}:${event.name || ""}`;
-    const next = [...activityRef.current];
-    if (event.status === "started") {
-      if (!next.some((item) => item.key === key && item.status === "active")) {
-        next.push({ ...event, id: `activity-${++activityId.current}`, key, status: "active" });
-      }
-    } else {
-      let activeIndex = -1;
-      for (let index = next.length - 1; index >= 0; index -= 1) {
-        if (next[index].key === key && next[index].status === "active") {
-          activeIndex = index;
-          break;
-        }
-      }
-      if (activeIndex >= 0) next[activeIndex] = { ...next[activeIndex], status: event.status };
-      else next.push({ ...event, id: `activity-${++activityId.current}`, key });
-    }
-    activityRef.current = next;
-    setActivityItems(next);
+    if (/generating|geometry/i.test(message)) setProgress("Creating your 3D jewelry");
+    else if (/preparing.*preview/i.test(message)) setProgress("Preparing your preview");
+    else if (/guide|searching/i.test(message)) setProgress("Finding jewelry information");
+    else if (/catalog|database|inventory/i.test(message)) setProgress("Checking the catalog");
+    else setProgress("Reviewing your request");
   }
 
   useEffect(() => {
@@ -261,16 +152,13 @@ export default function SheCraftChat() {
     requestRef.current = request;
     setProgress("Sending your request…");
     setFailure(null);
-    activityRef.current = [];
-    activityId.current = 0;
-    setActivityItems([]);
     if (!retry) {
       setDraft("");
       setMessages((previous) => [...previous, { role: "user", text, time: new Date() }]);
     }
 
     try {
-      const result = await askSheCraft(text, request.signal, recordProgress, conversationId, recordActivity);
+      const result = await askSheCraft(text, request.signal, recordProgress, conversationId);
       if (result.conversationId !== undefined) setConversationId(result.conversationId);
       setMessages((previous) => [...previous, {
         role: "assistant",
@@ -280,15 +168,10 @@ export default function SheCraftChat() {
         design: result.design,
         options: result.options,
         brief: result.brief,
-        activity: activityRef.current,
         time: new Date(),
       }]);
     } catch (error) {
       if (!request.signal.aborted) {
-        activityRef.current = activityRef.current.map((item) => item.status === "active"
-          ? { ...item, status: "failed" }
-          : item);
-        setActivityItems(activityRef.current);
         setFailure({
           question: text,
           message: error.name === "SheCraftChatError" ? error.message : null,
@@ -344,16 +227,13 @@ export default function SheCraftChat() {
         </header>
 
         <div className="sc-chat-scroll" ref={logRef} tabIndex={0} aria-label="Chat conversation">
-          <div className="sc-chat-message sc-chat-message--assistant">
-            <div className="sc-chat-byline">SheCraft</div>
-            <p>Generate a ring or bracelet in 3D, or ask about jewelry. For a guide picture, say “show me a picture”; ask “explain it and show me a picture” for both text and images.</p>
-          </div>
-
           <div role="log" aria-label="Messages" className="sc-chat-messages">
             {messages.map((message, index) => <ChatMessage key={index} message={message} onPreview={closeChat} />)}
           </div>
-          {(isPending || failure) && (
-            <ActivityTimeline items={activityItems} activeLabel={isPending ? progress : ""} failed={Boolean(failure)} />
+          {isPending && (
+            <p role="status" aria-live="polite">
+              {progress}<span className="sc-chat-loading-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
+            </p>
           )}
           {messages.at(-1)?.options?.length > 0 && (
             <div className="sc-chat-prompts" aria-label="Design choices">

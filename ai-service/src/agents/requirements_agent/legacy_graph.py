@@ -18,7 +18,7 @@ from ..shared.logging import invoke_tool_logged, log_node
 from ..shared.react import agent_callbacks
 from .brief import Brief, RequirementsUpdate, apply_update, menu_update
 from .prompts import REQUIREMENTS, STRUCTURE, SUPERVISOR
-from .tools import REQUIREMENTS_TOOLS
+from .tools import build_requirements_tools
 
 logger = logging.getLogger("uvicorn.error.shecraft.agents")
 
@@ -75,16 +75,17 @@ def build_graph(knowledge: Callable[[str], dict], model=None):
             timeout=45, max_retries=2,
             rate_limiter=InMemoryRateLimiter(requests_per_second=0.2, max_bucket_size=1),
         )
+    requirements_tools = build_requirements_tools(model)
     supervisor = model.bind_tools([DelegateRequirements, ConsultGuides]).with_config(
         {"callbacks": agent_callbacks("legacy_supervisor")}
     )
-    specialist = model.bind_tools(REQUIREMENTS_TOOLS).with_config(
+    specialist = model.bind_tools(requirements_tools).with_config(
         {"callbacks": agent_callbacks("legacy_requirements")}
     )
     structure = model.with_structured_output(RequirementsUpdate, method="json_schema").with_config(
         {"callbacks": agent_callbacks("legacy_requirements_output")}
     )
-    tools = {tool.name: tool for tool in REQUIREMENTS_TOOLS}
+    tools = {tool.name: tool for tool in requirements_tools}
     progress = {
         "check_required_fields": "Checking which design details are still needed…",
         "check_preference_consistency": "Checking your preferences for conflicts…",

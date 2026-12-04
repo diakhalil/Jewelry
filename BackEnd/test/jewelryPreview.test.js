@@ -60,6 +60,12 @@ test("missing Blender and cancellation return worker slots for retries", async (
     count: 1, size: 7, diameter: 60,
   };
   try {
+    await assert.rejects(generatePreview(randomUUID(), { ...validDesign, metal: undefined }, options), {
+      code: "UNSUPPORTED_DESIGN",
+    });
+    await assert.rejects(generatePreview(randomUUID(), { ...validDesign, size: undefined }, options), {
+      code: "UNSUPPORTED_DESIGN",
+    });
     for (let i = 0; i < 3; i++) {
       await assert.rejects(generatePreview(randomUUID(), validDesign, options), { code: "ENOENT" });
     }

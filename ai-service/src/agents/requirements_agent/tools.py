@@ -1,50 +1,69 @@
-"""Read-only tools the Customer Requirements Agent may request."""
+"""Typed requirements tools using technical metadata and the Database Agent."""
 
-import os
+import json
+from pathlib import Path
 from typing import Literal
+from threading import Lock
 
-import httpx
 from langchain_core.tools import tool
+from pydantic import BaseModel, Field
 
-from .brief import OPTIONS, Brief, Preference, inconsistencies, missing_fields
+from .brief import Brief, Preference, inconsistencies
+
+_TECHNICAL_FIELDS = {"styles", "diameters_mm", "lengths_inches", "cuts", "stone_counts", "lettering_styles", "cuts_for_birthstones", "birthstone_backings", "charm_shapes"}
+_OPTIONS_PATH = Path(__file__).resolve().parents[4] / "FrontEnd" / "shecraft-frontend" / "src" / "config" / "jewelryOptions.json"
+
+
+class CatalogEvidence(BaseModel):
+    available: bool
+    answer: str
+    tables: list[str] = Field(default_factory=list)
+    row_count: int = 0
+    options: list[str] = Field(default_factory=list)
 
 
 @tool
 def check_required_fields(preferences: list[Preference]) -> dict:
-    """Check a proposed brief for missing design inputs. Include previously saved choices."""
+    """Inspect explicit customer facts. Decide necessary missing inputs using the requested design and technical constraints."""
     brief = Brief(preferences=preferences)
-    return {"missing": missing_fields(brief), "optional": ["budget", "occasion"]}
+    return {"supplied_fields": sorted({p.field for p in brief.preferences}), "validation_issues": inconsistencies(brief)}
 
 
 @tool
 def check_preference_consistency(preferences: list[Preference]) -> dict:
-    """Check the current candidate choices for incompatible budgets, units, exclusions and configurator options."""
+    """Validate positive amounts, explicit units, conflicting required values and exclusions without substituting catalog choices."""
     return {"issues": inconsistencies(Brief(preferences=preferences))}
 
 
 @tool
-def lookup_supported_options(
-    jewelry_type: str = "",
-    catalog: Literal["configurator", "materials", "stones", "charms"] = "configurator",
-) -> dict:
-    """Look up SheCraft's configurator choices or the real material/stone catalog. Catalog presence alone does not confirm compatibility or stock."""
-    kind = jewelry_type.strip().lower()
-    if kind and kind not in OPTIONS:
-        return {"supported_types": list(OPTIONS), "requested_type_supported": False}
-    if catalog == "configurator":
-        return OPTIONS[kind] if kind else {"supported_types": list(OPTIONS)}
-    url = os.getenv("SHECRAFT_BACKEND_URL", "http://localhost:5000").rstrip("/")
-    try:
-        response = httpx.get(f"{url}/api/{catalog}", timeout=5)
-        response.raise_for_status()
-        column = {"materials": "metal", "stones": "gem", "charms": "design"}[catalog]
-        names = sorted({str(row[column]) for row in response.json() if row.get(column)})
-    except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
-        return {"available": False, "message": "The live catalog could not be checked. Leave availability unconfirmed."}
-    result = {"catalog": names, "catalog_type": catalog, "configurator": OPTIONS.get(kind), "available": True}
-    if catalog == "charms":
-        result["note"] = "Rows labeled 'shapes' are identified by photos. Individual motifs cannot be verified from this label."
-    return result
+def lookup_supported_options(jewelry_type: str = "", catalog: Literal["configurator", "materials", "stones", "charms"] = "configurator") -> dict:
+    """Read static builder capabilities only. Live material, stone and charm facts require consult_database_agent."""
+    if catalog != "configurator":
+        return {"available": False, "required_tool": "consult_database_agent"}
+    data = json.loads(_OPTIONS_PATH.read_text(encoding="utf-8"))
+    capabilities = {kind: {key: value for key, value in fields.items() if key in _TECHNICAL_FIELDS} for kind, fields in data.items()}
+    return {"technical_configuration": capabilities.get(jewelry_type, capabilities), "scope": "Builder capabilities only. This does not establish catalog availability, prices, stock, or customer preferences."}
 
 
-REQUIREMENTS_TOOLS = [check_required_fields, check_preference_consistency, lookup_supported_options]
+def build_requirements_tools(model):
+    from ..db_agent.agent import answer_database_question
+    evidence = []
+    lock = Lock()
+
+    @tool
+    def consult_database_agent(question: str) -> dict:
+        """Delegate an explicit live catalog, stock or price question, or a request for catalog recommendations. Do not use this to verify facts the customer merely wants recorded in their design brief. Ask a combined question and use the returned evidence once."""
+        if model is None:
+            raise RuntimeError("A configured model is required for Database Agent delegation")
+        with lock:
+            if evidence:
+                return {**evidence[0], "reused_evidence": True, "instruction": "Use the existing evidence. Do not repeat catalog delegation this turn. Leave unanswered facts unknown."}
+            response = answer_database_question(question, model)
+            result = CatalogEvidence(available=True, **response).model_dump()
+            evidence.append(result)
+            return result
+
+    return [lookup_supported_options, consult_database_agent]
+
+
+REQUIREMENTS_TOOLS = [lookup_supported_options]
