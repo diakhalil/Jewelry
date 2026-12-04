@@ -4,6 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
+    "seed:design-catalog": "node scripts/seedDesignCatalog.js",
     "dev": "nodemon index.js",
     "start": "node index.js"
   },

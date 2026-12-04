@@ -94,8 +94,11 @@ DB_SHECRAFT/
 ```bash
 cd BackEnd
 npm ci
+npm run seed:design-catalog
 npm run dev
 ```
+Run the catalog setup once per database after importing the schema and seed data. It adds the builder rules used by Customer Requirements and preserves existing catalog rows on reruns.
+
 ### 3️⃣ Frontend (Port 3000)
 ```bash
 cd FrontEnd/shecraft-frontend
@@ -226,6 +229,9 @@ The supervisor can route questions about current jewelry products, materials, an
 For local setup, configure `DB_AGENT_USER` and `DB_AGENT_PASSWORD` in `ai-service/.env`; connection settings can fall back to `DB_*` values from `BackEnd/.env`. For shared or deployed environments, create a separate MySQL account with `SELECT` permission only on approved tables; do not configure the chat agent with a MySQL root account. `DB_AGENT_MAX_ROWS` defaults to 500, and `DB_AGENT_QUERY_TIMEOUT_MS` bounds query work. If explicitly set, process environment variables take precedence over `ai-service/.env`, which takes precedence over `BackEnd/.env`. The deterministic backend models still handle normal application transactions such as orders and inventory updates; the conversational SQL agent is for read-only questions.
 
 The [supervisor](ai-service/src/agents/supervisor/supervisor.py) routes requests to the [3D specialist](ai-service/src/agents/jewelry_3d/agent.py), [RAG specialist](ai-service/src/agents/rag_agent/agent.py), [read-only database specialist](ai-service/src/agents/db_agent/agent.py), or [customer requirements specialist](ai-service/src/agents/requirements_agent/agent.py) through the [LangGraph](ai-service/src/agents/supervisor/graph.py). The requirements specialist keeps a structured customer brief across turns, checks required fields and consistency, and looks up verified storefront options. An input guard checks message size, control characters, and clearly unsafe out-of-scope requests before routing. Specialist results pass through domain validation and an output guard, which bounds answer/source sizes, checks for credential or raw SQL leakage, validates citation fields, and removes raw tool arguments/results from returned traces. These deterministic checks are defense in depth; they are not a complete prompt-injection detector. The graph uses an in-memory checkpointer keyed by conversation thread ID; checkpoints last only for the lifetime of the Python process.
+
+Customer Requirements logs its model and tool calls and a brief summary to `ai-service/logs/shecraft-agents.log` through the shared rotating logger. Search for the request ID to follow a single conversation turn or `event=requirements.brief.completed` to see readiness and counts. The summary omits the customer's message and preference values. Set `AGENT_LOG_PATH` to change the file path.
+
 
 The 3D service writes timestamped entries to its terminal and `ai-service/logs/shecraft-agents.log`; the RAG service writes to `ai-service/logs/shecraft-rag-agents.log`. Set `AGENT_LOG_PATH` or `RAG_AGENT_LOG_PATH` in `ai-service/.env` to change them. From the repository root, follow the 3D log with PowerShell.
 

@@ -48,6 +48,7 @@ app.use("/api/orders", orderRoutes);
 app.use("/api/designers", designerRoutes);
 app.use("/api/charms", charmRoutes);
 app.use("/api/materials", materialRoutes);
+app.use("/api/design-catalog", require("./routes/designCatalogRoutes"));
 app.use("/api/stones", stoneRoutes);
 app.use("/api/chat", chatRoutes);
 app.use("/api/accessory-instance", require("./routes/accessoryInstanceRoutes"));
