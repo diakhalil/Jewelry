@@ -83,20 +83,48 @@ def decide_validation(request: ValidationRequest) -> ValidationDecision:
         and request.configuration_fingerprint == request.last_revision_configuration_fingerprint
     )
 
+    def check_details(predicate) -> list[str]:
+        details: list[str] = []
+        for name, result in zip(request.required_checks, required):
+            if predicate(name, result):
+                detail = result.message if result is not None else "No result was produced."
+                details.append(f"{name.value}: {detail or 'Required evidence is unavailable.'}")
+        return details
+
+    technical_details = check_details(
+        lambda _name, result: result is not None and result.status == CheckStatus.TECHNICAL_ERROR
+    )
+    clarification_details = check_details(
+        lambda _name, result: result is not None and result.status in {
+            CheckStatus.CLARIFICATION_REQUIRED, CheckStatus.SKIPPED,
+        }
+    )
+    incomplete_details = check_details(
+        lambda name, result: (
+            result is None
+            or result.status == CheckStatus.SKIPPED
+            or result.status in {CheckStatus.PASSED, CheckStatus.FAILED} and not _evidence_is_usable(result, request)
+            or result.status == CheckStatus.CLARIFICATION_REQUIRED and result.evidence is not None
+            and not _evidence_is_usable(result, request)
+            or invalid_full_plan and name in FULL_DESIGN_REQUIRED_CHECKS
+        )
+    )
+    detail_text = lambda items: "; ".join(items)[:800]
+
     if technical:
         route = DecisionRoute.TECHNICAL_ERROR
-        summary = "A validation service failed; design validity could not be determined. Retry the same design after the service is available."
+        summary = "Validation could not complete: " + detail_text(technical_details) + ". Approval is withheld. Retry after the named service is available."
         complete = False
     elif clarifications or any(
         result is not None and result.status == CheckStatus.CLARIFICATION_REQUIRED
         for result in required
     ):
         route = DecisionRoute.CLARIFICATION_REQUIRED
-        summary = "A customer choice or approved mapping must be clarified before validation can continue."
+        summary = "Clarification is required before validation can continue: " + detail_text(clarification_details) + ". Approval is withheld."
         complete = False
     elif missing_or_unusable:
         route = DecisionRoute.INCOMPLETE_VALIDATION
-        summary = "Required validation evidence is missing, stale, mismatched, or not authoritative; approval is withheld."
+        summary = "Validation is incomplete: " + detail_text(incomplete_details) + ". Approval is withheld."
         complete = False
     elif (
         request.mode == ValidationMode.FOCUSED

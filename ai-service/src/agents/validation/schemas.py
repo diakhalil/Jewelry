@@ -196,6 +196,22 @@ FULL_DESIGN_REQUIRED_CHECKS = (
 )
 
 
+class TrustedValidationInputs(StrictModel):
+    """Server assembled confirmed inputs; never source from HTTP or LLM output."""
+
+    catalog_requests: list[dict[str, Any]] = Field(default_factory=list, max_length=100)
+    inventory_request: InventoryCheckInput | None = None
+    pricing_request: dict[str, Any] | None = None
+    confirmed_configuration: dict[str, Any] | None = None
+    field_provenance: dict[str, Literal["explicit", "conversation_default"]] = Field(default_factory=dict)
+    approved_adaptation_mappings: list[ApprovedAdaptationMapping] = Field(default_factory=list, max_length=100)
+    expected_assembly_components: list[ExpectedAssemblyComponent] = Field(default_factory=list, max_length=100)
+    revision_attempts: int = Field(default=0, ge=0)
+    max_revision_attempts: int = Field(default=3, ge=1)
+    previous_invalid_configuration: dict[str, Any] | None = None
+    previous_invalid_assembly_components: list[ExpectedAssemblyComponent] = Field(default_factory=list, max_length=100)
+
+
 class ValidationRequest(StrictModel):
     """Internal deterministic plan/results; required checks come from app policy."""
 

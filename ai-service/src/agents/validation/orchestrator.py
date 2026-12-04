@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from threading import RLock
 from typing import Any
 
 from pydantic import ValidationError
@@ -29,6 +30,8 @@ from .schemas import (
     CheckResult,
     CheckStatus,
     FULL_DESIGN_REQUIRED_CHECKS,
+    InventoryCheckInput,
+    RequestedComponent,
     ValidationCase,
     ValidationDecision,
     ValidationMode,
@@ -87,6 +90,43 @@ class ValidationOrchestrator:
         )
         self._results: dict[CheckName, CheckResult] = {}
         self._catalog_requests = [dict(item) for item in self.case.catalog_requests]
+        # ReAct may ask LangGraph to execute independent-looking check tools in
+        # parallel. Serialize per-request check evaluation so Inventory can
+        # consume the Catalog result and each provider is called at most once.
+        self._check_lock = RLock()
+
+    def _inventory_with_exact_catalog_ids(self, inventory: InventoryCheckInput) -> InventoryCheckInput:
+        """Resolve only a unique exact catalog match; preserve every requested quantity."""
+        catalog = self._results.get(CheckName.CATALOG)
+        if catalog is None and CheckName.CATALOG in self.required_checks:
+            catalog = self.check(CheckName.CATALOG)
+        if catalog is None:
+            return inventory
+
+        request_counts: dict[str, int] = {}
+        for item in self._catalog_requests:
+            kind = item.get("component_type")
+            if isinstance(kind, str):
+                request_counts[kind] = request_counts.get(kind, 0) + 1
+        matches_by_type: dict[str, list[Any]] = {}
+        for match in catalog.catalog_matches:
+            matches_by_type.setdefault(match.component_type, []).append(match)
+
+        resolved_ids: dict[str, str] = {}
+        for kind, matches in matches_by_type.items():
+            if request_counts.get(kind) != 1 or len(matches) != 1:
+                continue
+            match = matches[0]
+            if match.status == "matched" and match.selected_component_id:
+                resolved_ids[kind] = match.selected_component_id
+
+        components = [
+            item.model_copy(update={"component_id": resolved_ids.get(item.component_type)})
+            if item.component_id is None else item
+            for item in inventory.components
+        ]
+        material_id = inventory.material_id or resolved_ids.get("material")
+        return InventoryCheckInput(material_id=material_id, components=components)
 
     def _run_adaptation(self) -> CheckResult:
         result = evaluate_adaptation(self.case, self.decision_request)
@@ -151,13 +191,14 @@ class ValidationOrchestrator:
     def _run_inventory(self) -> CheckResult:
         if self.case.inventory_request is None:
             return _missing_check(CheckName.INVENTORY, "No trusted inventory request was supplied.")
+        inventory = self._inventory_with_exact_catalog_ids(self.case.inventory_request)
         db_request, _aggregated, issues = make_database_inventory_request(
-            self.case.request_fingerprint, self.case.inventory_request,
+            self.case.request_fingerprint, inventory,
         )
         if issues:
             # The deterministic validator returns customer clarification without
             # assuming a component ID or quantity.
-            return validate_inventory_evidence(self.case.inventory_request, None, self.decision_request)
+            return validate_inventory_evidence(inventory, None, self.decision_request)
         if self.database_provider is None:
             return self._technical(CheckName.INVENTORY, "The approved Database Agent evidence provider is unavailable.")
         try:
@@ -168,7 +209,7 @@ class ValidationOrchestrator:
             return self._technical(CheckName.INVENTORY, "The inventory evidence provider failed.")
         if evidence is not None and not isinstance(evidence, DatabaseEvidence):
             return self._technical(CheckName.INVENTORY, "The inventory provider returned an unsupported evidence type.")
-        return validate_inventory_evidence(self.case.inventory_request, evidence, self.decision_request)
+        return validate_inventory_evidence(inventory, evidence, self.decision_request)
 
     def _run_price(self) -> CheckResult:
         if self.case.pricing_request is None:
@@ -231,24 +272,25 @@ class ValidationOrchestrator:
 
     def check(self, name: CheckName) -> CheckResult:
         """Run an applicable operation once; model tool choices do not set scope."""
-        if name in self._results:
-            return self._results[name]
-        if name not in self.required_checks:
-            result = _missing_check(name, "This check was not required by the trusted application plan.")
-        elif name == CheckName.CATALOG:
-            result = self._run_catalog()
-        elif name == CheckName.INVENTORY:
-            result = self._run_inventory()
-        elif name == CheckName.PRICE:
-            result = self._run_price()
-        elif name == CheckName.COMPATIBILITY:
-            result = self._run_compatibility()
-        elif name == CheckName.ADAPTATION:
-            result = self._run_adaptation()
-        else:
-            result = _missing_check(name, "No provider interface is registered for this check.")
-        self._results[name] = result
-        return result
+        with self._check_lock:
+            if name in self._results:
+                return self._results[name]
+            if name not in self.required_checks:
+                result = _missing_check(name, "This check was not required by the trusted application plan.")
+            elif name == CheckName.CATALOG:
+                result = self._run_catalog()
+            elif name == CheckName.INVENTORY:
+                result = self._run_inventory()
+            elif name == CheckName.PRICE:
+                result = self._run_price()
+            elif name == CheckName.COMPATIBILITY:
+                result = self._run_compatibility()
+            elif name == CheckName.ADAPTATION:
+                result = self._run_adaptation()
+            else:
+                result = _missing_check(name, "No provider interface is registered for this check.")
+            self._results[name] = result
+            return result
 
     def run_all_results(self) -> list[CheckResult]:
         """Execute every trusted required check, independent of model tool choice."""
@@ -259,6 +301,29 @@ class ValidationOrchestrator:
         checks = self.run_all_results()
         request = self.decision_request.model_copy(update={"checks": checks})
         return decide_validation(request)
+
+    def finalize_after_react_failure(self) -> ValidationDecision:
+        """Decide from cached evidence without starting checks after model failure.
+
+        Results already produced by typed tools are retained. Every required
+        check that did not finish is marked technical-error, so an interrupted
+        ReAct turn cannot imply that missing evidence passed.
+        """
+        with self._check_lock:
+            required = self.required_checks or [CheckName.CATALOG]
+            checks = [
+                self._results.get(name) or CheckResult(
+                    check=name,
+                    status=CheckStatus.TECHNICAL_ERROR,
+                    message="The Validation Agent stopped before this required check produced evidence.",
+                )
+                for name in required
+            ]
+            request = self.decision_request.model_copy(update={
+                "required_checks": required,
+                "checks": checks,
+            })
+            return decide_validation(request)
 
 
 def orchestrate_validation(

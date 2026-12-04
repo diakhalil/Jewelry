@@ -18,14 +18,12 @@ from pydantic import BaseModel, ConfigDict, Field
 from ..shared.logging import logger, request_log_id
 from ..shared.react import run_react_agent
 from ..shared.state import AgentState
-from .decision import decide_validation
 from .orchestrator import ValidationOrchestrator
 from .prompts import VALIDATION_AGENT_SYSTEM_PROMPT
 from .providers import DatabaseEvidenceProvider, PricingEvidenceProvider, ThreeDEvidenceProvider
 from .schemas import (
     CheckName,
     CheckResult,
-    CheckStatus,
     ValidationCase,
     ValidationDecision,
     ValidationRequest,
@@ -142,6 +140,10 @@ class ValidationAgent:
             ),
             args_schema=_NoToolArguments,
             handle_tool_error=False,
+            # This tool already returns the deterministic final outcome. Stop
+            # the ReAct graph here instead of spending another model call on
+            # narration that cannot change the decision.
+            return_direct=True,
         ))
         return tools
 
@@ -186,20 +188,21 @@ class ValidationAgent:
                     max_iterations=6,
                 )
             except Exception as exc:
-                failed_check = orchestrator.required_checks[0] if orchestrator.required_checks else CheckName.CATALOG
-                failure = CheckResult(
-                    check=failed_check,
-                    status=CheckStatus.TECHNICAL_ERROR,
-                    message="The Validation Agent reasoning service failed.",
-                )
-                failure_request = orchestrator.decision_request.model_copy(update={
-                    "required_checks": orchestrator.required_checks or [failed_check],
-                    "checks": [failure],
-                })
-                decision = decide_validation(failure_request)
+                # The model may fail while narrating after one or more typed
+                # checks have already produced authoritative evidence. Reuse
+                # those request-scoped results; never retry Gemini or discard
+                # completed checks. Missing checks are marked technical by the
+                # orchestrator and cannot pass the deterministic gate.
+                decision = orchestrator.finalize_after_react_failure()
                 logger.error(
-                    "event=agent.failed request=%s agent=%s status=failed error_type=%s",
+                    "event=agent.react_failed request=%s agent=%s status=finalized_from_cached_evidence "
+                    "error_type=%s checks=%s route=%s",
                     request_log_id.get(), agent_name, type(exc).__name__,
+                    ",".join(
+                        f"{item.check.value}:{item.status.value}"
+                        for item in decision.check_results
+                    ),
+                    decision.route.value,
                 )
                 return ValidationAgentOutput(
                     decision=decision,

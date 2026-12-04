@@ -1,6 +1,7 @@
 // src/controllers/accessoryInstanceController.js
 const {
   createAccessoryInstance,
+  previewAccessoryPrice,
   cancelAccessoryReservation,
 } = require("../models/accessoryInstanceModel");
 const { getMaterialsByMetal } = require("../models/materialModel");
@@ -44,6 +45,20 @@ exports.createAccessory = async (req, res) => {
       code: err.code,
       sqlMessage: err.sqlMessage,
     });
+  }
+};
+
+
+exports.previewAccessory = async (req, res) => {
+  try {
+    const { type, materialID, product, charms = [], stones = [] } = req.body || {};
+    if (!type) return res.status(400).json({ message: "Missing type" });
+    if (!materialID) return res.status(400).json({ message: "An explicitly selected materialID is required" });
+    const { totalPrice, breakdown, currency } = await previewAccessoryPrice({ type, materialID, product, charms, stones });
+    return res.json({ computedPrice: totalPrice, breakdown, currency });
+  } catch (err) {
+    const status = err.status || 500;
+    return res.status(status).json({ message: status === 400 ? err.message : "Failed to preview accessory price" });
   }
 };
 

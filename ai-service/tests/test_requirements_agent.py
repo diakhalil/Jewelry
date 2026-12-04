@@ -13,6 +13,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from agents.requirements_agent.api import create_router
+from agents.requirements_agent import agent as requirements_agent
 from agents.requirements_agent.brief import Brief, Preference, RequirementsUpdate, apply_update, inconsistencies
 from agents.requirements_agent.legacy_graph import build_graph
 from agents.requirements_agent.tools import lookup_supported_options
@@ -368,6 +369,74 @@ class RequirementsTests(unittest.TestCase):
         self.assertEqual([p.value for p in revised.choices("birth_month")], ["March"])
         occasion = Brief(preferences=[choice("other", "February")])
         self.assertFalse(occasion.choices("birth_month"))
+
+
+def test_requirements_react_parses_final_json_without_gemini_structured_output(monkeypatch):
+    payload = update(choice("jewelry_type", "ring"), choice("metal", "14K Gold"))
+    observed = {}
+
+    def fake_runner(**kwargs):
+        observed.update(kwargs)
+        return {"messages": [AIMessage(content=payload.model_dump_json())]}
+
+    monkeypatch.setattr(requirements_agent, "run_react_agent", fake_runner)
+    result = requirements_agent.update_requirements("I want a 14K gold ring.", None, [], model=object())
+
+    assert "response_format" not in observed
+    assert '"informational": false' in observed["system_prompt"]
+    assert {item["field"] for item in result["brief"]["preferences"]} == {"jewelry_type", "metal"}
+
+
+def test_requirements_react_rejects_malformed_final_json(monkeypatch):
+    import pytest
+
+    monkeypatch.setattr(
+        requirements_agent,
+        "run_react_agent",
+        lambda **_kwargs: {"messages": [AIMessage(content="not a RequirementsUpdate JSON object")]},
+    )
+
+    with pytest.raises(RuntimeError, match="invalid RequirementsUpdate JSON"):
+        requirements_agent.update_requirements("I want a ring.", None, [], model=object())
+
+
+def test_ring_without_measurement_returns_the_existing_customer_clarification(monkeypatch):
+    proposed = update(
+        choice("jewelry_type", "ring"), choice("metal", "14K Gold"),
+        choice("style", "Celeste Solitaire"), choice("stone_count", "1"),
+        choice("stone", "Diamond"), choice("cut", "Round"),
+    )
+    monkeypatch.setattr(
+        requirements_agent,
+        "run_react_agent",
+        lambda **_kwargs: {"messages": [AIMessage(content=proposed.model_dump_json())]},
+    )
+
+    result = requirements_agent.update_requirements(
+        "I want a 14K gold solitaire diamond ring.", None, [], model=object()
+    )
+
+    assert result["brief"]["status"] == "collecting"
+    assert "measurement" in result["brief"]["missing"]
+    assert "inner diameter in millimeters" in result["brief"]["next_question"]
+
+
+def test_requirements_keeps_unknown_budget_currency_unassigned(monkeypatch):
+    proposed = update(choice("budget_max", "$10", amount=10, unit="USD"))
+    monkeypatch.setattr(
+        requirements_agent,
+        "run_react_agent",
+        lambda **_kwargs: {"messages": [AIMessage(content=proposed.model_dump_json())]},
+    )
+
+    result = requirements_agent.update_requirements(
+        "My maximum budget is $10.", None, [], model=object()
+    )
+
+    budget = next(item for item in result["brief"]["preferences"] if item["field"] == "budget_max")
+    assert budget["amount"] == 10
+    assert budget["unit"] is None
+    assert "unit" in result["answer"].casefold()
 
 
 if __name__ == "__main__":

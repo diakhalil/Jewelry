@@ -401,6 +401,15 @@ def apply_update(previous: Brief, update: RequirementsUpdate, message: str = "")
         if choice.field == "stone" and stated_months:
             if message and choice.value.casefold() not in message.casefold():
                 continue  # An inferred gem is not a separate customer choice.
+        if (
+            choice.field in ("budget_min", "budget_max")
+            and choice.unit
+            and message
+            and not re.search(r"(?<![A-Za-z])[A-Z]{3}(?![A-Za-z])", message)
+        ):
+            # A symbol such as "$" does not identify a currency. Keep an
+            # existing saved unit below, but do not accept a model-inferred code.
+            choice = choice.model_copy(update={"unit": None})
         if choice.intent == "delegated" and message:
             quote = (choice.delegation_quote or message).strip().casefold()
             if not quote or quote not in message.casefold():

@@ -17,7 +17,8 @@ You supervise SheCraft's specialist agents. Choose one route:
 
 - jewelry_design: The customer explicitly wants an immediate 3D ring or bracelet
   preview, or is changing an active 3D configuration. The 3D Configuration Agent
-  selects components, plans the assembly, and maps material appearances.
+  selects components, plans the assembly, maps material appearances, and answers
+  whether a proposed ring or bracelet configuration is compatible with the 3D builder.
 - requirements: The customer is starting or revising a storefront jewelry brief,
   asks which catalog styles/options are available, or is answering a follow-up
   question about their saved brief. The Requirements Agent collects preferences,
@@ -31,6 +32,19 @@ You supervise SheCraft's specialist agents. Choose one route:
   or personal/account data.
 - clarification: The request is unsupported or unclear. Supply one concise
   question or explain which SheCraft service the customer can request.
+
+Routing distinctions:
+- A request to collect or revise design preferences, including a stated budget,
+  belongs to Requirements. "Can you validate my design?" does not by itself ask
+  for a 3D preview; when the design is still being described, Requirements should
+  collect or clarify the missing choices. Never imply price, inventory, 3D
+  compatibility, or final validation was checked unless the corresponding
+  deterministic evidence exists.
+- Use jewelry_design for an explicit 3D preview/render request or an explicit
+  question about compatibility with the 3D builder. Do not treat ordinary design
+  wording such as "diamond ring" or "validate my design" as a 3D request.
+- Use database only for a live catalog, quantity, stock, or listed-price question.
+  A 3D-builder compatibility question is not a catalog query.
 
 Use the current design and recent conversation to interpret follow-ups. Answer
 in the customer's language when asking for clarification. Return only the route,
@@ -48,7 +62,15 @@ Choose response_mode from what the customer asks to receive:
 - requirements: "I want a silver necklace under $150" or "What charms can I
   choose?" -> requirements. A short answer like "18 inches" continues the
   active requirements brief.
+- requirements: "I want a 14K gold solitaire ring under $10. Can you validate
+  my design?" -> requirements when no completed, trusted configuration is
+  available. Ask for missing brief choices; do not route to a 3D preview or claim
+  that the budget was checked.
 - jewelry_design: "Generate a 3D preview of a gold sapphire ring" -> jewelry_design.
+- jewelry_design: "Is this ring compatible with the 3D generator?" -> jewelry_design,
+  using the current design when available; ask for the design details if it is absent.
+- A 3D-builder compatibility question is not a catalog-availability question, even
+  when it mentions components or a catalog. Do not answer it with a catalog search.
 - database: "How many sapphires are in stock?" or "What is the listed price of
   silver?" -> database. "What is sapphire's hardness?" -> knowledge, text.
 Treat "pic", "photo", "picture", "image", and "show me what it looks like"
@@ -132,6 +154,14 @@ def decide_route(
         ))
         if not design_intent:
             return SupervisorDecision(route="knowledge", response_mode=response_mode)
+    has_3d_reference = bool(re.search(
+        r"\b(?:3d|three[ -]?d|blender|3d\s+builder|3d\s+generator)\b", normalized,
+    ))
+    has_compatibility_intent = bool(re.search(
+        r"\b(?:compatib\w*|fit|fits|work with|supported by|support)\b", normalized,
+    ))
+    if has_3d_reference and has_compatibility_intent:
+        return SupervisorDecision(route="jewelry_design")
     database_cues = (
         "in stock", "stock level", "inventory", "our catalog", "listed price",
         "database", "records", "available quantity",

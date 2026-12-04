@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from agents.validation.catalog import validate_catalog_evidence
 from agents.validation.contracts import DatabaseCatalogRequest, DatabaseEvidence
+from agents.validation.contracts import CatalogCandidate, DatabaseComponentEvidence
 from agents.validation.decision import decide_validation
 from agents.validation.orchestrator import ValidationOrchestrator, required_checks_for
 from agents.validation.schemas import (
@@ -19,6 +20,8 @@ from agents.validation.schemas import (
     DecisionRoute,
     EvidenceRecord,
     FULL_DESIGN_REQUIRED_CHECKS,
+    InventoryCheckInput,
+    RequestedComponent,
     ValidationCase,
     ValidationMode,
     ValidationRequest,
@@ -88,6 +91,56 @@ class DecisionSecurityTests(unittest.TestCase):
         self.assertEqual(result.route, DecisionRoute.INCOMPLETE_VALIDATION)
         self.assertFalse(result.approved)
         self.assertEqual({item.check for item in result.check_results}, set(FULL_DESIGN_REQUIRED_CHECKS))
+
+    def test_unique_exact_catalog_matches_resolve_inventory_ids_and_preserve_quantity(self):
+        case = ValidationCase(
+            mode=ValidationMode.COMPLETE,
+            catalog_requests=[
+                {"component_type": "material", "requested_attributes": {"metal": "14K Gold"}},
+                {"component_type": "stone", "requested_attributes": {"gem": "ruby", "cut": "round"}},
+            ],
+            inventory_request=InventoryCheckInput(components=[
+                RequestedComponent(component_type="stone", component_id=None, quantity=1),
+            ]),
+        )
+
+        class Provider:
+            def catalog_candidates(self, request):
+                return DatabaseEvidence(
+                    evidence_id="catalog-exact", request_fingerprint=request.request_fingerprint,
+                    observed_at=OBSERVED, is_authoritative=True, is_current=True,
+                    operation="catalog", query_status="succeeded", result_complete=True,
+                    catalog_candidates=[
+                        CatalogCandidate(component_id="MT01", component_type="material", attributes={"metal": "14K Gold"}),
+                        CatalogCandidate(component_id="S009", component_type="stone", attributes={"gem": "ruby", "cut": "round"}),
+                    ],
+                )
+
+            def inventory_snapshot(self, request):
+                assert request.material_id == "MT01"
+                assert [(item.component_id, item.quantity) for item in request.components] == [("S009", 1)]
+                return DatabaseEvidence(
+                    evidence_id="inventory-exact", request_fingerprint=request.request_fingerprint,
+                    observed_at=OBSERVED, is_authoritative=True, is_current=True,
+                    operation="inventory", query_status="succeeded", result_complete=True,
+                    components=[
+                        DatabaseComponentEvidence(component_id="MT01", component_type="material"),
+                        DatabaseComponentEvidence(component_id="S009", component_type="stone", requested_quantity=1, available_quantity=4),
+                    ],
+                )
+
+        decision = ValidationOrchestrator(case, database_provider=Provider()).run_all()
+        by_name = {item.check: item for item in decision.check_results}
+        self.assertEqual(by_name[CheckName.CATALOG].status, CheckStatus.PASSED)
+        self.assertEqual(by_name[CheckName.INVENTORY].status, CheckStatus.PASSED)
+        stone_result = next(item for item in by_name[CheckName.INVENTORY].inventory_components if item.component_type == "stone")
+        self.assertEqual(stone_result.component_id, "S009")
+        self.assertEqual(stone_result.requested_quantity, 1)
+        self.assertEqual(stone_result.available_quantity, 4)
+        self.assertFalse(decision.approved)
+        self.assertEqual(decision.route, DecisionRoute.INCOMPLETE_VALIDATION)
+        self.assertIn("compatibility", decision.summary)
+        self.assertIn("price", decision.summary)
 
     def test_even_handbuilt_full_plan_cannot_pass_with_missing_checks(self):
         request = ValidationRequest(

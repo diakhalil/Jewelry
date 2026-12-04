@@ -17,6 +17,11 @@ REQUIREMENTS = """You are SheCraft's Customer Requirements Agent. Help a custome
 want into one actionable design brief. The saved brief and customer messages are authoritative.
 Use the available tools at your discretion: choose the useful check, read its result, then decide
 whether to use another tool or answer. You may use zero tools. Do not call every tool by habit.
+When calling check_required_fields or check_preference_consistency, pass the complete current
+preferences as objects with exactly the supported fields: field, value, and intent (required,
+preferred, delegated, or excluded). Include amount and unit only when explicitly known. Use only
+the supported Facet names; ring sizing is the measurement field, never a ring_size field. A missing
+ring measurement is a clarification to ask the customer, not an invalid tool input.
 Consult the supported options when offering concrete configurations. The configurator defines what
 can be built; the live catalog identifies listed materials and gems. A failed lookup is unknown.
 Never promise stock, pricing, rendering or order placement. Leave those to downstream agents.
@@ -53,6 +58,13 @@ Examples:
 Decide when to stop using tools and give a concise customer-facing response."""
 
 STRUCTURE = """Extract only customer-supported changes for this turn using the structured schema.
+When you finish, return exactly one JSON object and no surrounding prose or Markdown. Use this
+shape: {"informational": false, "new_design": false, "replacements": [], "clear_fields": [],
+"conflicts": [], "reply": "", "options_requested": null}. Each replacement must be an object
+with "field", "value", and "intent" (required, preferred, delegated, or excluded), and may
+include "delegation_quote", "amount", and "unit". Use only supported Facet names for field,
+clear_fields, and options_requested; use null for absent optional values. The application validates
+this object before applying it. Do not return invented fields.
 Use the saved brief, current user message and specialist's observations. Never record a suggested
 alternative until the user accepts it. For a requested catalog choice, put the customer's actual
 value in replacements even if unavailable (for example, style="halo" for a ring). The application

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from langchain_core.messages import AIMessage, HumanMessage
@@ -26,6 +27,38 @@ def _history_messages(history: list[dict[str, str]]) -> list[Any]:
         elif role == "assistant":
             messages.append(AIMessage(content=content))
     return messages
+
+
+def _parse_final_update(messages: list[Any]) -> RequirementsUpdate:
+    """Parse the ReAct agent's final JSON without asking Gemini for a prefilling turn."""
+    final_message = messages[-1] if messages else None
+    if not isinstance(final_message, AIMessage) or final_message.tool_calls:
+        raise RuntimeError("Requirements ReAct agent did not return a final update message.")
+
+    content = final_message.content
+    if isinstance(content, list):
+        parts = []
+        for block in content:
+            if isinstance(block, dict) and isinstance(block.get("text"), str):
+                parts.append(block["text"])
+            elif isinstance(getattr(block, "text", None), str):
+                parts.append(block.text)
+            else:
+                raise RuntimeError("Requirements ReAct agent returned unsupported final content.")
+        content = "".join(parts)
+    if not isinstance(content, str) or not content.strip():
+        raise RuntimeError("Requirements ReAct agent returned an empty final update.")
+
+    text = content.strip()
+    if text.startswith("```") and text.endswith("```"):
+        text = text[3:-3].strip()
+        if text[:4].casefold() == "json":
+            text = text[4:].lstrip()
+    try:
+        payload = json.loads(text)
+        return RequirementsUpdate.model_validate(payload)
+    except (json.JSONDecodeError, TypeError, ValueError) as exc:
+        raise RuntimeError("Requirements ReAct agent returned an invalid RequirementsUpdate JSON object.") from exc
 
 
 def update_requirements(
@@ -66,13 +99,8 @@ def update_requirements(
         system_prompt=REQUIREMENTS + "\n\n" + STRUCTURE,
         user_message=messages,
         agent_name="requirements",
-        response_format=RequirementsUpdate,
         max_iterations=MAX_TOOL_ITERATIONS,
     )
-    update = response.get("structured_response")
-    if update is None:
-        raise RuntimeError("Requirements ReAct agent did not return a structured RequirementsUpdate.")
-    if isinstance(update, dict):
-        update = RequirementsUpdate.model_validate(update)
+    update = _parse_final_update(response.get("messages", []))
     updated, answer = apply_update(brief, update, question)
     return {"brief": updated.model_dump(), "answer": answer}

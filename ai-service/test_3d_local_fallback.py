@@ -72,7 +72,7 @@ assert any(event["stage"] == "rag.agent" for event in knowledge["trace"])
 
 unrelated = agent.invoke("Show me the event schedule", None, inventory, materials)
 assert unrelated["result"].route == "clarification"
-assert [event["next"] for event in unrelated["trace"]] == ["end"]
+assert [event["next"] for event in unrelated["trace"] if "next" in event] == ["end"]
 
 without_emerald = [stone for stone in inventory if stone["gem"] != "Emerald"]
 out_of_stock = agent.invoke("Create a rose gold emerald ring", None, without_emerald, materials)
@@ -141,7 +141,7 @@ configured.model = ScriptedToolModel(
             {"name": "modular_3d_assembly_planner", "args": {"design": design, "components": components}, "id": "plan"},
             {"name": "material_gem_appearance_mapper", "args": {"design": design}, "id": "materials"},
         ]),
-        AIMessage(content="Configuration ready."),
+        AIMessage(content=module.InterpretationResult(route="configuration", design=result["result"].design).model_dump_json()),
     ],
 )
 react = configured.invoke("Make a rose gold emerald ring", None, inventory, materials)
@@ -154,7 +154,7 @@ assert {entry["tool"] for entry in react["trace"] if entry["stage"] == "3d.react
 
 configured.model = ScriptedToolModel(
     decision=module.InterpretationResult(route="clarification", clarification="Which size should I use?"),
-    responses=[AIMessage(content="Which size should I use?")],
+    responses=[AIMessage(content=module.InterpretationResult(route="clarification", clarification="Which size should I use?").model_dump_json())],
 )
 clarification = configured.invoke("Make a ring", None, inventory, materials)
 assert next(event["next"] for event in clarification["trace"] if "next" in event) == "jewelry_3d_agent"
