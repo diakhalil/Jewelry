@@ -144,3 +144,29 @@ test("keeps the design conversation and sends the customer's choice", async () =
     "Pink", expect.any(AbortSignal), expect.any(Function), askSheCraft.mock.calls[0][3]
   );
 });
+
+test("requirements options are read-only and typed revisions continue the saved brief", async () => {
+  const options = ["Silver", "Gold"];
+  askSheCraft.mockResolvedValueOnce({
+    answer: "Which metal would you like?", options, conversationId: "brief-1",
+    brief: { status: "collecting", preferences: [], option_field: "metal", options },
+  }).mockResolvedValueOnce({
+    answer: "What inner diameter fits you?", conversationId: "brief-1",
+    brief: { status: "collecting", preferences: [{ field: "metal", value: "Silver", intent: "preferred" }],
+      option_field: "measurement", options: ["14 mm"] },
+  });
+  openChat();
+  const input = screen.getByRole("textbox", { name: "Your jewelry question" });
+  fireEvent.change(input, { target: { value: "An Aurora Band ring please" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  fireEvent.click(await screen.findByText("Available options · metal"));
+  expect(screen.getByText("Silver")).toBeVisible();
+  expect(screen.queryByRole("button", { name: "Silver" })).toBeNull();
+  expect(askSheCraft).toHaveBeenCalledTimes(1);
+  fireEvent.change(input, { target: { value: "I prefer silver" } });
+  fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+  expect(await screen.findByText("Available options · measurement")).toBeVisible();
+  expect(screen.getByText(/Design brief/)).toBeVisible();
+  expect(askSheCraft).toHaveBeenLastCalledWith("I prefer silver", expect.any(AbortSignal),
+    expect.any(Function), "brief-1");
+});

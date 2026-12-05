@@ -374,33 +374,26 @@ def answer_database_question(question: str, model: Any) -> dict[str, Any]:
             latest_result = json.loads(latest_result)
         except json.JSONDecodeError:
             latest_result = None
+    if isinstance(latest_result, dict) and latest_result.get("ok") is False and not latest_result.get("truncated"):
+        raise UnsafeDatabaseQuery("The database query was rejected; no catalog evidence is available.")
     if not isinstance(latest_result, dict) or latest_result.get("ok") is not True or latest_result.get("truncated") is True:
         raise RuntimeError("Database ReAct agent did not return complete query evidence.")
 
-    final_message = messages[-1] if messages else None
-    if not isinstance(final_message, AIMessage) or final_message.tool_calls:
-        raise RuntimeError("Database ReAct agent did not return a final answer message.")
-    content = final_message.content
-    if isinstance(content, list):
-        text_parts = []
-        for block in content:
-            if isinstance(block, dict) and isinstance(block.get("text"), str):
-                text_parts.append(block["text"])
-            elif isinstance(getattr(block, "text", None), str):
-                text_parts.append(block.text)
-            else:
-                raise RuntimeError("Database ReAct agent returned unsupported final content.")
-        content = "".join(text_parts)
-    if not isinstance(content, str) or not content.strip():
-        raise RuntimeError("Database ReAct agent returned an empty final answer.")
-
-    answer_text = content.strip()
-    try:
-        structured_answer = DatabaseAnswer.model_validate_json(answer_text)
-    except (TypeError, ValueError):
-        structured_answer = None
+    structured_answer = result.get("structured_response")
     if structured_answer is not None:
+        structured_answer = DatabaseAnswer.model_validate(structured_answer)
         answer_text = structured_answer.answer.strip()
+    else:
+        final_message = messages[-1] if messages else None
+        if not isinstance(final_message, AIMessage) or final_message.tool_calls:
+            raise RuntimeError("Database ReAct agent did not return a final answer message.")
+        answer_text = final_message.text.strip()
+        try:
+            structured_answer = DatabaseAnswer.model_validate_json(answer_text)
+        except ValueError:
+            pass
+        if structured_answer is not None:
+            answer_text = structured_answer.answer.strip()
     if not answer_text:
         raise RuntimeError("Database ReAct agent returned an empty final answer.")
 
@@ -414,7 +407,11 @@ def answer_database_question(question: str, model: Any) -> dict[str, Any]:
         or row_count < 0
     ):
         raise RuntimeError("Database ReAct agent returned invalid query evidence metadata.")
-    answer = DatabaseAnswer(answer=answer_text, tables=tables, row_count=row_count)
+    # Only values in the successful, complete query can ground selectable labels.
+    labels = {str(value) for row in latest_result.get("rows", []) if isinstance(row, dict)
+              for value in row.values() if value is not None}
+    options = [label for label in structured_answer.options if label in labels] if structured_answer else []
+    answer = DatabaseAnswer(answer=answer_text, tables=tables, row_count=row_count, options=options)
     logger.info("db_agent.answer_completed tables=%s rows=%s", ",".join(answer.tables), answer.row_count)
     return answer.model_dump()
 

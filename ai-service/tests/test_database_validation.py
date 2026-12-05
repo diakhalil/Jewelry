@@ -24,7 +24,7 @@ class DatabaseValidationTests(unittest.TestCase):
             answer_database_question("Available materials?", Mock())
 
     def test_buttons_require_values_from_a_successful_query(self):
-        observation = ToolMessage(content='{"ok":true,"rows":[{"metal":"Silver"}]}', name="run_read_only_database_query", tool_call_id="approved")
+        observation = ToolMessage(content='{"ok":true,"tables":["material"],"row_count":1,"truncated":false,"rows":[{"metal":"Silver"}]}', name="run_read_only_database_query", tool_call_id="approved")
         answer = DatabaseAnswer(answer="Silver is listed.", options=["Silver", "Invented material"])
         with patch("agents.db_agent.agent.run_react_agent", return_value={"messages": [observation], "structured_response": answer}):
             result = answer_database_question("Available materials?", Mock())

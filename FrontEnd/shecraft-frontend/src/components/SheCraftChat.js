@@ -34,9 +34,15 @@ function ChatMessage({ message, onPreview }) {
           <ArrowUpRight size={16} aria-hidden="true" />
         </Link>
       )}
+      {message.brief?.options?.length > 0 && (
+        <details className="sc-chat-sources">
+          <summary>Available options · {message.brief.option_field?.replace(/_/g, " ")}</summary>
+          <ul>{message.brief.options.map(option => <li key={option}>{option}</li>)}</ul>
+        </details>
+      )}
       {message.brief?.preferences?.length > 0 && (
         <details className="sc-chat-sources">
-          <summary>Design brief · {message.brief.status === "ready" ? "Ready for design" : "In progress"}</summary>
+          <summary>Design brief · {{ready: "Ready for design", collecting: "In progress", needs_review: "Extras need design review"}[message.brief.status]}</summary>
           <ul>
             {message.brief.preferences.map((preference, index) => (
               <li key={`${preference.field}-${index}`}>
@@ -281,7 +287,7 @@ export default function SheCraftChat() {
               {progress}<span className="sc-chat-loading-dots" aria-hidden="true"><span>.</span><span>.</span><span>.</span></span>
             </p>
           )}
-          {messages.at(-1)?.options?.length > 0 && (
+          {!messages.at(-1)?.brief && messages.at(-1)?.options?.length > 0 && (
             <div className="sc-chat-prompts" aria-label="Design choices">
               {messages.at(-1).options.map((option) => (
                 <button key={option} type="button" disabled={isPending} onClick={() => send(option)}>

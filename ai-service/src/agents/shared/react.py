@@ -123,6 +123,7 @@ def run_react_agent(
     agent_name: str = "specialist",
     response_format: Any | None = None,
     max_iterations: int = 8,
+    max_concurrency: int | None = None,
 ) -> dict[str, Any]:
     """Run a specialist's ReAct loop and return its messages and optional schema output.
 
@@ -166,6 +167,7 @@ def run_react_agent(
             {"messages": messages},
             config={
                 "recursion_limit": max(10, max_iterations * 2 + 3),
+                **({"max_concurrency": max_concurrency} if max_concurrency is not None else {}),
                 "callbacks": agent_callbacks(agent_name),
                 "metadata": {"shecraft_agent": agent_name},
             },
