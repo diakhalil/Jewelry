@@ -1,4 +1,4 @@
-import { Component, Suspense, useMemo, useRef, useState } from "react";
+import { Component, Suspense, useId, useMemo, useRef, useState } from "react";
 import { Link, useLocation, useParams } from "react-router-dom";
 import { Canvas } from "@react-three/fiber";
 import { Center, Html, OrbitControls, useGLTF } from "@react-three/drei";
@@ -12,6 +12,7 @@ const demoUrl = `${process.env.PUBLIC_URL}/models/gold-sapphire-ring.glb`;
 
 function JewelryModel({ modelUrl }) {
   const { scene } = useGLTF(modelUrl);
+  const displayedScene = useMemo(() => scene.clone(true), [scene]);
   const scale = useMemo(() => {
     const { x, y, z } = new Box3().setFromObject(scene).getSize(new Vector3());
     return 2 / Math.max(x, y, z);
@@ -20,7 +21,7 @@ function JewelryModel({ modelUrl }) {
   return (
     <group scale={scale}>
       <Center>
-        <primitive object={scene} />
+        <primitive object={displayedScene} />
       </Center>
     </group>
   );
@@ -41,25 +42,27 @@ class PreviewErrorBoundary extends Component {
   }
 }
 
-export default function SapphireRingPreview() {
+export default function SapphireRingPreview({ embedded = false, previewDesign } = {}) {
   const controls = useRef(null);
   const [autoRotate, setAutoRotate] = useState(false);
-  const { id } = useParams();
+  const { id: routeId } = useParams();
+  const id = previewDesign?.id || routeId;
+  const titleId = useId();
   const { state } = useLocation();
   const modelUrl = id ? jewelryPreviewUrl(id) : demoUrl;
-  const title = id ? state?.title || "Your 3D jewelry design" : "Gold & Sapphire Ring";
+  const title = id ? previewDesign?.title || state?.title || "Your 3D jewelry design" : "Gold & Sapphire Ring";
   const errorMessage = id
-    ? "This preview could not be loaded. Open Ask SheCraft and generate it again."
+    ? "This preview has expired or is unavailable. Ask SheCraft to generate it again."
     : "The 3D ring could not be loaded.";
 
   return (
-    <section className="sapphire-preview" aria-labelledby="sapphire-preview-title">
+    <section className={`sapphire-preview${embedded ? " sapphire-preview--embedded" : ""}`} aria-labelledby={titleId}>
       <div className="sapphire-preview-content">
-        <Link to={id ? "/" : "/rings"} className="sapphire-preview-back">
+        {!embedded && <Link to={id ? "/" : "/rings"} className="sapphire-preview-back">
           <ArrowLeft size={18} aria-hidden="true" />
           {id ? "Back to collections" : "Back to rings"}
-        </Link>
-        <h1 id="sapphire-preview-title">{title}</h1>
+        </Link>}
+        {embedded ? <h3 id={titleId}>{title}</h3> : <h1 id={titleId}>{title}</h1>}
         <p>Drag to rotate. Scroll or pinch to zoom.</p>
 
         <div className="sapphire-preview-stage" role="region" aria-label="Interactive 3D jewelry preview">

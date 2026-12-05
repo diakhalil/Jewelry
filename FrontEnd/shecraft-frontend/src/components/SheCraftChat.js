@@ -1,7 +1,10 @@
 import { useEffect, useRef, useState } from "react";
-import { ArrowUpRight, MessageCircle, Send, X } from "lucide-react";
+import { ArrowUpRight, MessageCircle, Send, X, History, Plus } from "lucide-react";
 import { Link } from "react-router-dom";
 import { askSheCraft } from "../api/chat";
+import useConversationHistory from "./useConversationHistory";
+import ConversationHistory from "./ConversationHistory";
+import SapphireRingPreview from "../pages/SapphireRingPreview";
 import "../styles/chat.css";
 
 const timeFormat = new Intl.DateTimeFormat(undefined, {
@@ -82,16 +85,26 @@ function ChatMessage({ message, onPreview }) {
 
 export default function SheCraftChat() {
   const [isOpen, setIsOpen] = useState(false);
-  const [messages, setMessages] = useState([]);
-  const [draft, setDraft] = useState("");
+  const history = useConversationHistory();
+  const { active, activeIdRef, update } = history;
+  const { messages, draft, failure } = active;
+  const [historyOpen, setHistoryOpen] = useState(() => window.matchMedia ? window.matchMedia("(min-width: 900px)").matches : true);
+  const [compactHistory, setCompactHistory] = useState(() => window.matchMedia ? window.matchMedia("(max-width: 760px)").matches : false);
+  useEffect(() => {
+    if (!window.matchMedia) return;
+    const media = window.matchMedia("(max-width: 760px)");
+    const resize = () => setCompactHistory(media.matches);
+    media.addEventListener?.("change", resize);
+    return () => media.removeEventListener?.("change", resize);
+  }, []);
   const [progress, setProgress] = useState("");
-  const [failure, setFailure] = useState(null);
-  const [conversationId, setConversationId] = useState(null);
+  const preview = [...messages].reverse().find((message) => message.design?.id)?.design;
   const isPending = Boolean(progress);
   const launcherRef = useRef(null);
   const dialogRef = useRef(null);
   const closeRef = useRef(null);
   const logRef = useRef(null);
+  const composerRef = useRef(null);
   const requestRef = useRef(null);
   const pressedBackdrop = useRef(false);
 
@@ -102,6 +115,27 @@ export default function SheCraftChat() {
       logRef.current.scrollTop = logRef.current.scrollHeight;
     }
   }, [isOpen, messages, progress, failure]);
+
+  function cancelRequest() {
+    requestRef.current?.abort();
+    requestRef.current = null;
+    setProgress("");
+  }
+
+  function newChat() {
+    cancelRequest();
+    history.newChat();
+    if (compactHistory) setHistoryOpen(false);
+    composerRef.current?.focus();
+  }
+
+  function selectChat(id) {
+    if (id === active.id) return;
+    cancelRequest();
+    history.select(id);
+    if (compactHistory) setHistoryOpen(false);
+    composerRef.current?.focus();
+  }
 
   function recordProgress(message) {
     if (/generating|geometry/i.test(message)) setProgress("Creating your 3D jewelry");
@@ -149,18 +183,20 @@ export default function SheCraftChat() {
     if (!text || text.length > maxQuestionLength || requestRef.current) return;
 
     const request = new AbortController();
+    const targetId = active.id;
+    const isCurrent = () => !request.signal.aborted && requestRef.current === request && activeIdRef.current === targetId;
     requestRef.current = request;
     setProgress("Sending your request…");
-    setFailure(null);
+    update(targetId, { failure: null });
     if (!retry) {
-      setDraft("");
-      setMessages((previous) => [...previous, { role: "user", text, time: new Date() }]);
+      update(targetId, (previous) => ({ draft: "", messages: [...previous.messages, { role: "user", text, time: new Date() }],
+        ...(!previous.renamed && !previous.messages.some((message) => message.role === "user") ? { title: text.slice(0, 48) } : {}) }));
     }
 
     try {
-      const result = await askSheCraft(text, request.signal, recordProgress, conversationId);
-      if (result.conversationId !== undefined) setConversationId(result.conversationId);
-      setMessages((previous) => [...previous, {
+      const result = await askSheCraft(text, request.signal, (message) => { if (isCurrent()) recordProgress(message); }, active.sessionId);
+      if (!isCurrent()) return;
+      update(targetId, (previous) => ({ messages: [...previous.messages, {
         role: "assistant",
         text: result.answer,
         sources: result.sources,
@@ -169,17 +205,17 @@ export default function SheCraftChat() {
         options: result.options,
         brief: result.brief,
         time: new Date(),
-      }]);
+      }] }));
     } catch (error) {
-      if (!request.signal.aborted) {
-        setFailure({
+      if (isCurrent()) {
+        update(targetId, { failure: {
           question: text,
-          message: error.name === "SheCraftChatError" ? error.message : null,
+          message: error.name === "SheCraftChatError" && !/agent|provider|workflow|python|sql|trace/i.test(error.message) ? error.message : null,
           requestId: error.requestId,
-        });
+        } });
       }
     } finally {
-      if (!request.signal.aborted) {
+      if (requestRef.current === request) {
         requestRef.current = null;
         setProgress("");
       }
@@ -203,7 +239,7 @@ export default function SheCraftChat() {
 
       <dialog
         id="shecraft-chat"
-        className="sc-chat"
+        className={`sc-chat${preview ? " sc-chat--with-preview" : ""}`}
         aria-labelledby="shecraft-chat-title"
         ref={dialogRef}
         onCancel={(event) => { event.preventDefault(); closeChat(); }}
@@ -221,11 +257,21 @@ export default function SheCraftChat() {
             <h2 id="shecraft-chat-title">Ask SheCraft</h2>
             <p>Jewelry design assistant</p>
           </div>
+          <div className="sc-chat-header-actions">
+          {!historyOpen && <button type="button" className="sc-button sc-chat-new" onClick={newChat}><Plus size={16} aria-hidden="true" />New Chat</button>}
+          <button type="button" className="sc-chat-close" aria-label="Toggle conversation history" aria-expanded={historyOpen} onClick={() => setHistoryOpen((value) => !value)}><History size={20} aria-hidden="true" /></button>
           <button type="button" className="sc-chat-close" aria-label="Close chat" onClick={closeChat} ref={closeRef}>
             <X size={21} aria-hidden="true" />
           </button>
+          </div>
         </header>
-
+        <div className={`sc-chat-workspace${historyOpen ? " sc-chat-workspace--history" : ""}`}>
+        {historyOpen && compactHistory && <button type="button" className="sc-chat-history-backdrop" aria-label="Close conversation history" onClick={() => setHistoryOpen(false)} />}
+        {historyOpen && <ConversationHistory history={history} onNew={newChat} onSelect={selectChat} onDelete={(id) => {
+          if (id === active.id) cancelRequest();
+          history.remove(id);
+        }} />}
+        <main className="sc-chat-main">
         <div className="sc-chat-scroll" ref={logRef} tabIndex={0} aria-label="Chat conversation">
           <div role="log" aria-label="Messages" className="sc-chat-messages">
             {messages.map((message, index) => <ChatMessage key={index} message={message} onPreview={closeChat} />)}
@@ -247,7 +293,7 @@ export default function SheCraftChat() {
           {failure && (
             <div className="sc-chat-error">
               <p role="alert">{failure.message || "The jewelry assistant is temporarily unavailable."}</p>
-              {failure.requestId && <p className="sc-chat-request-id">Request {failure.requestId}</p>}
+              {failure.requestId && <details className="sc-chat-request-id"><summary>Support reference</summary>{failure.requestId}</details>}
               <button type="button" onClick={() => { logRef.current.focus(); send(failure.question, true); }}>
                 Try again
               </button>
@@ -256,20 +302,27 @@ export default function SheCraftChat() {
         </div>
 
         <footer className="sc-chat-footer">
+          {history.storageError && <p className="sc-chat-storage-note" role="alert">{history.storageError}</p>}
           <form className="sc-chat-form" onSubmit={(event) => { event.preventDefault(); send(draft); }}>
             <input
+              ref={composerRef}
               type="text"
               aria-label="Your jewelry question"
               placeholder="Ask a jewelry question"
               maxLength={maxQuestionLength}
               value={draft}
-              onChange={(event) => setDraft(event.target.value)}
+              onChange={(event) => update(active.id, { draft: event.target.value })}
             />
             <button type="submit" className="sc-button" disabled={isPending || !draft.trim()} aria-label="Send message">
               <Send size={18} aria-hidden="true" />
             </button>
           </form>
         </footer>
+        </main>
+        {preview && <aside className="sc-chat-preview-panel" aria-label="Current conversation preview">
+          <SapphireRingPreview key={`${active.id}:${preview.id}`} embedded previewDesign={preview} />
+        </aside>}
+        </div>
       </dialog>
     </>
   );

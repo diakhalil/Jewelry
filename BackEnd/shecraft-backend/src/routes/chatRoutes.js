@@ -1,6 +1,8 @@
 const { randomUUID } = require("node:crypto");
 const router = require("express").Router();
 const { generatePreview, previewModel } = require("../jewelryPreview");
+const { assistantPreviewResponse, validationMatchesDesign } = require("../assistantPreviewResponse");
+const { formatRagSources, formatDatabaseSources } = require("../citationSources");
 const stoneModel = require("../models/stoneModel");
 const materialModel = require("../models/materialModel");
 
@@ -11,38 +13,6 @@ const designSessions = new Map();
 
 function log(requestId, event, details = {}) {
   console.info(JSON.stringify({ time: new Date().toISOString(), requestId, event, ...details }));
-}
-
-function formatRagSources(sources) {
-  if (!Array.isArray(sources)) return [];
-  return sources.flatMap((source, index) => {
-    if (typeof source?.file_name !== "string") return [];
-    const kind = source.kind === "image" ? "image" : "text";
-    return [{
-      reference: source.label ?? `${kind === "image" ? "I" : "T"}${index + 1}`,
-      title: source.file_name,
-      page: source.page_number ?? null,
-      excerpt: source.excerpt ?? source.text ?? "",
-      kind,
-      image_id: source.image_id ?? null,
-      image_url: source.image_url ?? null,
-      score: source.score ?? null,
-    }];
-  });
-}
-
-function formatDatabaseSources(sources) {
-  if (!Array.isArray(sources)) return [];
-  return sources.flatMap((source, index) => {
-    if (source?.kind !== "database") return [];
-    return [{
-      reference: source.label ?? `DB${index + 1}`,
-      title: source.file_name ?? "Jewelry database",
-      page: null,
-      excerpt: source.excerpt ?? "Live database query",
-      kind: "database",
-    }];
-  });
 }
 
 async function readAssistantStream(response, requestId, onActivity) {
@@ -268,6 +238,8 @@ router.post("/", async (req, res) => {
         conversationId,
         options: Array.isArray(interpretation.options) ? interpretation.options : [],
       };
+      const validationResponse = assistantPreviewResponse({ answer: result.answer, sources: [] }, interpretation);
+      Object.assign(result, validationResponse);
       rememberTurn(
         conversationId,
         previous,
@@ -281,21 +253,28 @@ router.post("/", async (req, res) => {
       return res.end();
     }
     design = interpretation.design;
+    if (interpretation.validation_required && !validationMatchesDesign(interpretation)) {
+      const error = new Error("Current design validation is incomplete; no preview was generated.");
+      error.code = "UNSUPPORTED_DESIGN";
+      throw error;
+    }
     failureStep = "blender";
     log(requestId, "design.selected", design);
     log(requestId, "3d.configuration_validated", { transforms: interpretation.assembly?.transforms?.length });
     progress("Generating validated geometry…");
-    const result = await generatePreview(requestId, design, {
+    const preview = await generatePreview(requestId, design, {
       assembly: interpretation.assembly,
       signal: controller.signal,
       log: (event, details) => log(requestId, event, details),
       progress,
     });
+    const result = assistantPreviewResponse(preview, interpretation);
     result.conversationId = conversationId;
     result.assembly = interpretation.assembly;
     result.trace = interpretation.trace;
     result.toolCalls = interpretation.tool_calls;
-    rememberTurn(conversationId, previous, design, question, result.answer);
+    rememberTurn(conversationId, previous,
+      { ...design, _requires_full_validation: interpretation.validation_required === true }, question, result.answer);
     if (controller.signal.aborted) return;
     log(requestId, "chat.completed", { elapsedMs: Date.now() - started, sources: result.sources.length });
     if (!stream) return res.json({ ...result, requestId });

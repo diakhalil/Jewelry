@@ -30,7 +30,7 @@ def test_specialist_normalizes_shared_pydantic_state_before_reading_it(monkeypat
     assert called["state"]["question"] == "Check this design."
 
 
-def test_3d_react_uses_final_json_without_structured_output_prefill(monkeypatch):
+def test_3d_react_requests_shared_validated_output_and_renderer_rules(monkeypatch):
     instance = object.__new__(jewelry_agent.ConfigurationAgent)
     instance.model = object()
     instance.provider = "gemini"
@@ -56,7 +56,8 @@ def test_3d_react_uses_final_json_without_structured_output_prefill(monkeypatch)
         "trace": [],
     })
 
-    assert "response_format" not in observed
+    assert observed["response_format"] is jewelry_agent.InterpretationResult
+    assert "not 8 <= self.stone_count <= 32" in observed["user_message"].content
     assert "exactly one JSON object" in observed["system_prompt"]
     assert result["result"].route == "clarification"
     assert result["result"].missing_fields == ["ring_size"]
@@ -87,6 +88,42 @@ def test_3d_react_rejects_malformed_final_json(monkeypatch):
         })
 
 
+def test_3d_delegates_catalog_and_returns_invalid_assembly_feedback(monkeypatch):
+    from langchain_core.tools import StructuredTool
+
+    instance = object.__new__(jewelry_agent.ConfigurationAgent)
+    instance.model = object()
+    instance.provider = "gemini"
+    instance.component_lookup_tool = object()
+    instance.material_mapper_tool = object()
+    instance.assembly_planner_tool = StructuredTool.from_function(
+        func=jewelry_agent.plan_assembly_tool, name="modular_3d_assembly_planner",
+        description="Plan assembly", args_schema=jewelry_agent.AssemblyPlannerToolInput,
+        handle_tool_error=True,
+    )
+    received = []
+    monkeypatch.setattr(jewelry_agent, "answer_database_question", lambda question, model:
+        received.append((question, model)) or {"answer": "Catalog evidence", "sources": []})
+
+    def runner(**kwargs):
+        tools = {tool.name: tool for tool in kwargs["tools"] if hasattr(tool, "name")}
+        query = "Recommend a rose gold ring with a white lab-grown diamond under $1500."
+        evidence = tools["consult_database_agent"].invoke({"question": query})
+        assert evidence["answer"] == "Catalog evidence"
+        feedback = tools["modular_3d_assembly_planner"].invoke({"design": {
+            "kind": "ring", "style": "solitaire", "metal": "rose-gold", "gem": "diamond",
+            "diamond_color": "white", "ring_size": 7,
+        }, "components": []})
+        assert "successful component lookup" in feedback
+        assert received == [(query, instance.model)]
+        return {"messages": [], "structured_response": jewelry_agent.InterpretationResult(
+            route="clarification", clarification="Please clarify the requested catalog choice.")}
+
+    monkeypatch.setattr(jewelry_agent, "run_react_agent", runner)
+    instance._react({"question": "Recommend and generate", "conversation_history": [],
+                     "inventory": [], "materials": [], "trace": []})
+
+
 def test_3d_react_accepts_schema_valid_json_wrapped_in_provider_prose():
     payload = {
         "route": "clarification",
@@ -98,6 +135,37 @@ def test_3d_react_accepts_schema_valid_json_wrapped_in_provider_prose():
     ])
     assert parsed.route == "clarification"
     assert parsed.missing_fields == ["ring_size"]
+
+
+def test_trusted_validation_runs_without_keyword_and_blocks_rejected_preview(monkeypatch):
+    from types import SimpleNamespace
+    from agents.validation.schemas import TrustedValidationInputs
+
+    instance = object.__new__(jewelry_agent.ConfigurationAgent)
+    instance.model = object()
+    instance.database_evidence_provider = None
+    instance.pricing_evidence_provider = None
+    instance.three_d_evidence_provider = None
+    observed = []
+
+    def validate(state, **kwargs):
+        observed.append(state)
+        return SimpleNamespace(result={"route": "clarification", "clarification": "Validation rejected this design."},
+                               decision=SimpleNamespace(approved=False))
+
+    monkeypatch.setattr(jewelry_agent, "validate_supervisor_state", validate)
+    design = jewelry_agent.CandidateJewelryDesign(kind="ring", style="solitaire", metal="rose-gold",
+                                                gem="diamond", diamond_color="white", ring_size=7)
+    result = instance._validate({
+        "question": "Generate the preview.", "trusted_validation_inputs": TrustedValidationInputs(),
+        "assembly": jewelry_agent.plan_assembly(design.model_dump(), jewelry_agent.lookup_components(design.model_dump())),
+        "result": jewelry_agent.InterpretationResult(route="configuration", design={
+            "kind": "ring", "style": "solitaire", "metal": "rose-gold", "gem": "diamond",
+            "diamond_color": "white", "ring_size": 7,
+        }),
+    })
+    assert len(observed) == 1
+    assert result["result"].route == "clarification"
 
 
 def test_local_fallback_does_not_invent_style_grade_or_convert_ring_diameter():

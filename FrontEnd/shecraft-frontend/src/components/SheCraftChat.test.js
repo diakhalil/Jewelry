@@ -1,8 +1,9 @@
-import { act, fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import SheCraftChat from "./SheCraftChat";
 import { askSheCraft } from "../api/chat";
 
 jest.mock("../api/chat");
+jest.mock("../pages/SapphireRingPreview", () => () => <div data-testid="jewelry-preview" />);
 jest.mock("react-router-dom", () => ({
   Link: ({ to, children, onClick, className }) => (
     <a href={to} className={className} onClick={(event) => { event.preventDefault(); onClick(); }}>
@@ -12,6 +13,7 @@ jest.mock("react-router-dom", () => ({
 }), { virtual: true });
 
 beforeEach(() => {
+  localStorage.clear();
   askSheCraft.mockReset();
   HTMLDialogElement.prototype.showModal = function () {
     this.setAttribute("open", "");
@@ -50,7 +52,7 @@ test("sends a suggested question and shows an answer with sources", async () => 
   fireEvent.change(input, { target: { value: question } });
   fireEvent.click(screen.getByRole("button", { name: "Send message" }));
   expect(screen.getByRole("status")).toHaveTextContent("Sending your request");
-  expect(askSheCraft).toHaveBeenCalledWith(question, expect.any(AbortSignal), expect.any(Function), null);
+  expect(askSheCraft).toHaveBeenCalledWith(question, expect.any(AbortSignal), expect.any(Function), expect.any(String));
   expect(await screen.findByText("Sizing guide response [T1]")).toBeVisible();
   expect(screen.getByText("Sources (1)")).toBeVisible();
   expect(screen.getByText("T1 · Sizing guide.pdf · p. 2")).toBeInTheDocument();
@@ -73,7 +75,7 @@ test("retries a failed typed question without duplicating it", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   expect(await screen.findByText("Pearl care guide response")).toBeVisible();
   expect(askSheCraft).toHaveBeenCalledTimes(2);
-  expect(screen.getAllByText("How do I clean pearls?")).toHaveLength(1);
+  expect(within(screen.getByRole("log", { name: "Messages" })).getAllByText("How do I clean pearls?")).toHaveLength(1);
 });
 
 test("closes with Escape or the backdrop and restores focus without losing the draft", () => {
@@ -139,6 +141,6 @@ test("keeps the design conversation and sends the customer's choice", async () =
   fireEvent.click(await screen.findByRole("button", { name: "Pink" }));
   expect(await screen.findByText("How many stones would you like?")).toBeVisible();
   expect(askSheCraft).toHaveBeenLastCalledWith(
-    "Pink", expect.any(AbortSignal), expect.any(Function), "conversation-1"
+    "Pink", expect.any(AbortSignal), expect.any(Function), askSheCraft.mock.calls[0][3]
   );
 });

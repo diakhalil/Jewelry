@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import inspect
 import math
 import os
 import re
@@ -31,6 +32,7 @@ from ..shared.provider import provider_request_budget, provider_status
 from ..supervisor.graph import build_assistant_graph
 from ..supervisor.supervisor import decide_route, nearest_text
 from .ring_sizing import RingSize
+from .integration_policy import full_validation_required, check_assembly, validation_case, validation_binding
 from ..validation.supervisor_adapter import (
     complete_case_from_requirements_brief,
     focused_catalog_case_from_brief,
@@ -119,6 +121,8 @@ You receive a current candidate design and live inventory data. Use ReAct reason
 4. Continue or finish with a validated configuration.
 
 Available tools:
+- consult_database_agent: live catalog recommendations, prices, inventory and budget evidence.
+- consult_rag_agent: jewelry knowledge and style guidance from the existing RAG Agent.
 - component_3d_library_lookup
 - modular_3d_assembly_planner
 - material_gem_appearance_mapper
@@ -133,6 +137,12 @@ Tool inputs use a validated design object. Use exact values:
 Preserve these canonical values when calling tools; do not substitute display labels.
 Never call a tool by keyword matching or a fixed request pattern. Never invent component IDs, asset paths, inventory, dimensions, or PBR values.
 Only assembly configurations derived from component-manifest evidence and inventory may proceed to Blender.
+For a requested catalog recommendation or budget check, consult the Database Agent before selecting a design. Preserve budget, lab-grown origin and all other customer constraints in draft. Do not claim affordability, availability or a catalog match without its evidence. A renderer preview does not establish a product's price or gemstone origin. If the evidence cannot support the requested recommendation, ask for clarification instead of generating an invented recommendation. Use RAG for relevant knowledge, not live prices or inventory.
+Set validation_mode="complete" for a purchase recommendation, a budget-constrained design or a request for full design validation. Use validation_mode="preview" only for a geometry preview or its revisions without purchase/budget approval. The server invokes Validation and withholds generation when complete validation is not approved. Never reduce the requested validation scope to obtain a preview.
+An explicitly requested geometry-only preview without a budget or purchase recommendation uses validation_mode="preview". A named catalog style alone does not request purchase validation: use its approved manifest mapping. Count, metal and color revisions of that geometry-only preview retain preview scope. Do not add catalog or purchase validation merely because a style has a storefront name.
+After a failed component lookup, correct its design and obtain successful lookup evidence before assembly. Pass the returned approved component records to the planner; do not invent replacements. A recoverable tool error requires corrected inputs or clarification, never a claim of success.
+Renderer limits come from the supplied schema and cross-field validator rules, not the catalog. For an unsupported parameter, clarify that technical constraint and suggest valid alternatives using those rules; do not consult the Database Agent to determine renderer limits. Preserve the existing preview and unrelated customer choices while awaiting a supported revision.
+For a count-only revision, suggest counts valid for the unchanged current design. Do not offer a different style, metal, color or sizing as a count alternative when the customer requested everything else unchanged.
 Return clarification if required fields or compatible components are unavailable.
 Preserve unchanged parameters for follow-up modifications.
 Preserve storefront style names in draft. Resolve renderer style using catalog_style_mappings in the approved manifest. Aurora Band maps to tennis geometry while retaining Aurora Band as the customer's style. Preserve requested metal, diamond color, ring size and stone count. Never substitute solitaire. Record supplied parameters even when an execution constraint prevents rendering. A subsequent count change edits only that count unless the customer changes another choice.
@@ -232,6 +242,7 @@ class AssemblyConfiguration(BaseModel):
 
 class InterpretationResult(BaseModel):
     route: Literal["knowledge", "database", "requirements", "configuration", "clarification"]
+    validation_mode: Literal["preview", "complete"] = "preview"
     answer: str | None = None
     sources: list[dict[str, Any]] = Field(default_factory=list)
     response_mode: Literal["text", "image", "both"] | None = None
@@ -297,6 +308,15 @@ def _parse_final_interpretation(messages: list[Any]) -> InterpretationResult:
         return InterpretationResult.model_validate(payload)
     except (TypeError, ValueError) as exc:
         raise RuntimeError("3D ReAct agent returned invalid InterpretationResult JSON.") from exc
+
+
+class SpecialistQuestion(BaseModel):
+    question: str = Field(min_length=1, max_length=1000)
+
+
+class SpecialistEvidence(BaseModel):
+    answer: str
+    sources: list[dict[str, Any]] = Field(default_factory=list)
 
 
 class DesignToolInput(BaseModel):
@@ -1157,7 +1177,7 @@ class ConfigurationAgent:
         if self.model is None:
             raise RuntimeError("No configured LLM: set GEMINI_API_KEY or OLLAMA_MODEL")
         from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
-        from langchain_core.tools import ToolException
+        from langchain_core.tools import StructuredTool, ToolException
 
         manifest = load_manifest()
 
@@ -1169,15 +1189,45 @@ class ConfigurationAgent:
                         or parsed.band_width_mm != 2.0 or parsed.band_thickness_mm != 2.5
                         or parsed.prong_count != 4):
                     raise ToolException("This preview supports round 5.3 mm stones, 2 mm band width, 2.5 mm band thickness, and four prongs. Preserve any already accepted alternative from the conversation; ask only if the customer has not yet accepted it.")
-                return func(design, **kwargs)
+                try:
+                    return func(design, **kwargs)
+                except ValueError as exc:
+                    # The existing planner rejects missing approved records.
+                    # Return input feedback to ReAct without changing geometry.
+                    logger.warning("event=3d.tool_input_rejected request=%s tool=%s error_type=%s", request_log_id.get(), func.__name__, type(exc).__name__)
+                    raise ToolException("The supplied component records do not form a valid approved assembly. Obtain a successful component lookup for this design and pass its returned records to the planner, or request clarification.") from exc
             return invoke
 
         tools = [tool.model_copy(update={"func": validate_template_input(tool.func), "handle_validation_error": True}) if hasattr(tool, "model_copy") else tool for tool in (
             self.component_lookup_tool, self.assembly_planner_tool, self.material_mapper_tool,
         )]
 
+        def consult_database(question: str) -> dict[str, Any]:
+            try:
+                response = answer_database_question(question, self.model)
+            except RuntimeError as exc:
+                if str(exc) != "Database ReAct agent did not query live database records.":
+                    raise
+                # No catalog evidence was produced. Keep the existing agent's
+                # fail-closed contract, but allow ReAct to clarify a misrouted
+                # technical question instead of aborting the customer turn.
+                raise ToolException("No live database query evidence was produced. Do not make catalog claims from this result. Renderer constraints are supplied in the input schema and cross-field rules; use them for technical clarification and supported alternatives.") from exc
+            return SpecialistEvidence.model_validate(response).model_dump()
+
+        def consult_rag(question: str) -> dict[str, Any]:
+            return SpecialistEvidence.model_validate(answer_with_react(question, "text", request_log_id.get(), self.model)).model_dump()
+
+        tools.extend([
+            StructuredTool.from_function(func=consult_database, name="consult_database_agent", args_schema=SpecialistQuestion,
+                handle_tool_error=True,
+                description="Ask the existing Database Agent for live catalog recommendations, prices, gemstone origin, inventory and budget evidence. Include all relevant customer constraints. Not for renderer limits: those are supplied by the input schema and cross-field validator rules."),
+            StructuredTool.from_function(func=consult_rag, name="consult_rag_agent", args_schema=SpecialistQuestion,
+                description="Ask the existing RAG Agent for jewelry knowledge or style guidance. It cannot establish live catalog prices or inventory."),
+        ])
+
         evidence_prompt = (
             f"Customer request: {state['question']}\n"
+            f"Server requires complete validation: {full_validation_required(state)}\n"
             f"Current design: {json.dumps(state.get('current_design'))}\n"
             f"Saved customer requirements brief: {json.dumps(state.get('requirements_brief'))}\n"
             f"Recent conversation: {json.dumps(state['conversation_history'])}\n"
@@ -1185,6 +1235,9 @@ class ConfigurationAgent:
             f"Available materials: {json.dumps(state.get('materials', [])[:100])}\n"
             f"Approved component manifest: {json.dumps(manifest)}"
             f"\nValidated renderer input schema: {json.dumps(CandidateJewelryDesign.model_json_schema())}"
+            # Pydantic's JSON schema omits cross-field model validators. Supply
+            # the actual validation rules, rather than duplicating their limits.
+            f"\nRenderer cross-field validation rules:\n{inspect.getsource(CandidateJewelryDesign.validate_kind)}"
             f"\nAccepted requirements brief (customer choices; do not invent mappings): {json.dumps(state.get('requirements_brief'))}\n"
             "For a ring, include ring_size only when a supported US size from 3-13 is confirmed. A physical inner diameter in millimeters is not a US ring size; ask for an approved conversion or a US size instead of converting it.\n"
             "For a bracelet, include bracelet_diameter_mm only when a supported 50-80 mm diameter is confirmed.\n"
@@ -1197,12 +1250,15 @@ class ConfigurationAgent:
             system_prompt=THREE_D_SYSTEM_PROMPT,
             user_message=HumanMessage(content=evidence_prompt),
             agent_name="jewelry_3d",
+            response_format=InterpretationResult,
             max_iterations=4,
         )
         messages = response.get("messages", [])
         trace = list(state["trace"])
         assembly_payload = None
         mapped_materials = None
+        catalog_evidence = []
+        specialist_evidence = []
         for message in messages:
             if isinstance(message, AIMessage):
                 for call in getattr(message, "tool_calls", []) or []:
@@ -1223,6 +1279,11 @@ class ConfigurationAgent:
                     "status": "failed" if message.status == "error" else "completed",
                 })
                 if isinstance(value, dict):
+                    if tool_name in {"consult_database_agent", "consult_rag_agent"} and message.status != "error":
+                        evidence = SpecialistEvidence.model_validate(value)
+                        specialist_evidence.append(evidence)
+                        if tool_name == "consult_database_agent":
+                            catalog_evidence.append(evidence)
                     if tool_name == "material_gem_appearance_mapper":
                         mapped_materials = value
                     try:
@@ -1238,9 +1299,18 @@ class ConfigurationAgent:
             result = InterpretationResult.model_validate(result)
         if not isinstance(result, InterpretationResult):
             result = _parse_final_interpretation(messages)
+        if catalog_evidence:
+            # Preserve the observed specialist answer and citations, not an
+            # invented price or recommendation reconstructed by the renderer.
+            result = result.model_copy(update={
+                "answer": "\n\n".join(item.answer for item in catalog_evidence),
+            })
+        result = result.model_copy(update={"sources": [source for item in specialist_evidence for source in item.sources]})
         if result.route == "clarification":
             draft = {**(state.get("current_design") or {}), **(result.draft or {})}
             draft.pop("awaiting_confirmation", None)
+            if full_validation_required(state, result):
+                draft["_requires_full_validation"] = True
             result = result.model_copy(update={"draft": draft})
         assembly = AssemblyConfiguration.model_validate(assembly_payload) if assembly_payload else None
         return {
@@ -1252,12 +1322,77 @@ class ConfigurationAgent:
 
     def _validate(self, state: dict[str, Any]) -> dict[str, Any]:
         state = _state_to_dict(state)
+        state["validation_decision"] = None
         logger.info("Validation started | request=%s step=3d.validation.started", request_log_id.get())
         result = (
             InterpretationResult.model_validate(state["result"])
             if isinstance(state.get("result"), dict)
             else state["result"]
         )
+        if result.route == "configuration" and result.design is None:
+            # Incomplete requests can still receive the existing Validation
+            # Agent's missing-input feedback, but can never reach generation.
+            result = result.model_copy(update={"route": "clarification",
+                "clarification": "A complete supported design is required before generation."})
+            state.update(result=result, assembly=None)
+        if result.route == "configuration":
+            try:
+                if result.design is None:
+                    raise ValueError("missing_design")
+                assembly = AssemblyConfiguration.model_validate(state["assembly"]) if state.get("assembly") else None
+                check_assembly(result.design, assembly)
+            except ValueError as exc:
+                logger.warning("event=3d.preflight_rejected request=%s error_type=%s", request_log_id.get(), type(exc).__name__)
+                rejected = result.model_copy(update={"route": "clarification", "design": None,
+                    "draft": {**(result.design.model_dump() if result.design else result.draft or {}),
+                              "_requires_full_validation": full_validation_required(state, result)},
+                    "clarification": "The assembly or dimensions do not match a supported configuration. Please correct the design before generating a preview."})
+                return {**state, "result": rejected, "assembly": None}
+            required = full_validation_required(state)
+            result = result.model_copy(update={"validation_mode": "complete" if required else "preview"})
+            state["result"] = result
+            logger.info("event=3d.validation_scope request=%s scope=%s thread_ref=%s current_design_present=%s brief_present=%s history_count=%s",
+                        request_log_id.get(), result.validation_mode, uuid.uuid5(uuid.NAMESPACE_OID, str(state.get("thread_id", ""))).hex[:12],
+                        bool(state.get("current_design")), bool(state.get("requirements_brief")), len(state.get("conversation_history", [])))
+        if result.route == "configuration" and state.get("trusted_validation_inputs") is not None:
+            # Trusted application inputs are sufficient to request validation;
+            # the customer need not repeat a particular validation keyword.
+            validation = validate_supervisor_state(
+                AgentState.model_validate(state), model=self.model,
+                database_provider=self.database_evidence_provider,
+                pricing_provider=self.pricing_evidence_provider,
+                three_d_provider=self.three_d_evidence_provider,
+            )
+            if validation.decision.approved and validation_binding(state, result.design, assembly, validation.decision) is None:
+                return {**state, "result": result.model_copy(update={"route": "clarification", "design": None,
+                    "clarification": "Validation evidence does not match the current design."}), "assembly": None}
+            return {**state, "result": InterpretationResult.model_validate(validation.result),
+                    "validation_decision": validation.decision}
+        if result.route == "configuration" and result.validation_mode == "complete":
+            # No trusted catalog/pricing inputs exist. Submit only real 3D tool
+            # evidence; Validation must report the missing checks, not approve
+            # a purchase using a catalog narrative or inferred IDs/currency.
+            case = validation_case(state, result.design, assembly)
+            validation = run_validation_agent(
+                AgentState.model_validate(state), case, model=self.model,
+                database_provider=self.database_evidence_provider,
+                pricing_provider=self.pricing_evidence_provider,
+                three_d_provider=self.three_d_evidence_provider,
+            )
+            if validation.decision.approved and validation_binding(state, result.design, assembly, validation.decision) is None:
+                return {**state, "result": result.model_copy(update={"route": "clarification", "design": None,
+                    "clarification": "Validation evidence does not match the current design."}), "assembly": None}
+            if not validation.decision.approved:
+                result = result.model_copy(update={
+                    "route": "clarification", "clarification": validation.customer_message,
+                    "draft": {**(result.draft or {}), **(result.design.model_dump() if result.design else {}),
+                              "_requires_full_validation": True},
+                    "design": None,
+                })
+            return {**state, "result": result, "validation_decision": validation.decision,
+                    "assembly": assembly if validation.decision.approved else None,
+                    "trace": [*state.get("trace", []), {"stage": "validation.complete",
+                        "tool": "validation_agent_v2", "status": validation.decision.route.value}]}
         # Explicit inventory questions must use Validation V2's catalog and
         # deterministic inventory checks, even when supervisor fallback routed
         # the turn through the Database or Requirements specialist.
@@ -1551,6 +1686,7 @@ class ConfigurationAgent:
             "question": question,
             "current_design": current_design,
             "trusted_validation_inputs": trusted_validation_inputs,
+            "validation_decision": None,
             "inventory": inventory,
             "materials": materials,
             "result": None,
@@ -1636,6 +1772,12 @@ def _assistant_payload(result: dict[str, Any]) -> dict[str, Any]:
         )
         payload["assembly"] = assembly.model_dump()
     payload["trace"] = result.get("trace", [])
+    decision = result.get("validation_decision")
+    payload["validation"] = decision.model_dump(mode="json") if decision is not None else None
+    assembly_value = result.get("assembly")
+    bound_assembly = AssemblyConfiguration.model_validate(assembly_value) if assembly_value else None
+    payload["validation_binding"] = validation_binding(result, interpretation.design, bound_assembly, decision)
+    payload["validation_required"] = full_validation_required(result, interpretation)
     payload["requirements_brief"] = result.get("requirements_brief")
     payload["tool_calls"] = [
         {"name": item["tool"], "stage": item["stage"], "status": item["status"]}
