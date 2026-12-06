@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "catalog_style_mappings": {
+    "Aurora Band": "aurora",
+    "Celeste Solitaire": "solitaire",
+    "Tennis Horizon": "tennis"
+  },
+  "coordinate_system": {
+    "units": "millimeters",
+    "export_scale": "meters",
+    "ring_axis": "Y",
+    "gem_axis": "Z"
+  },
+  "components": [
+    {
+      "component_id": "SC-BAND-RING-01",
+      "name": "Parametric ring band",
+      "geometry_type": "torus",
+      "role": "band",
+      "supported_kinds": ["ring"],
+      "asset_path": "tools/generate-sapphire-ring.py",
+      "dimensions_mm": {"width": [1.5, 8.0], "thickness": [1.0, 3.5], "ring_inner_diameter": [14.0, 22.6]},
+      "attachment_points": ["setting-gallery", "tennis-upper-arc"],
+      "supported_materials": ["gold", "silver", "rose-gold"],
+      "supported_styles": ["solitaire", "aurora", "tennis", "plain"],
+      "supported_parameters": ["ring_size", "ring_inner_diameter_mm", "band_width_mm", "band_thickness_mm"],
+      "restrictions": ["Ring only"]
+    },
+    {
+      "component_id": "SC-BAND-BANGLE-01",
+      "name": "Parametric bracelet band",
+      "geometry_type": "torus",
+      "role": "band",
+      "supported_kinds": ["bracelet"],
+      "asset_path": "tools/generate-sapphire-ring.py",
+      "dimensions_mm": {"width": [1.5, 8.0], "thickness": [1.0, 3.5]},
+      "attachment_points": ["setting-gallery"],
+      "supported_materials": ["gold", "silver", "rose-gold"],
+      "supported_styles": ["solitaire", "tennis", "plain"],
+      "supported_parameters": ["bracelet_diameter_mm", "band_width_mm", "band_thickness_mm"],
+      "restrictions": ["Bracelet inner diameter 50-80 mm"]
+    },
+    {
+      "component_id": "SC-SETTING-PRONG-01",
+      "name": "Four or six prong setting",
+      "geometry_type": "cones-and-gallery",
+      "role": "setting",
+      "supported_kinds": ["ring", "bracelet"],
+      "asset_path": "tools/generate-sapphire-ring.py",
+      "dimensions_mm": {"gemstone_size": [4.0, 12.0], "prong_count": [4, 6]},
+      "attachment_points": ["band-setting-gallery", "gemstone-girdle"],
+      "supported_materials": ["gold", "silver", "rose-gold"],
+      "supported_styles": ["solitaire", "aurora", "tennis"],
+      "supported_parameters": ["gemstone_shape", "gemstone_size_mm", "prong_count"],
+      "restrictions": ["Gemstone shapes: round, oval, princess, pear"]
+    },
+    {
+      "component_id": "SC-GEM-ROUND-01",
+      "name": "Parametric gemstone",
+      "geometry_type": "faceted-mesh",
+      "role": "gemstone",
+      "supported_kinds": ["ring", "bracelet"],
+      "asset_path": "tools/generate-sapphire-ring.py",
+      "dimensions_mm": {"gemstone_size": [4.0, 12.0]},
+      "attachment_points": ["gemstone-girdle"],
+      "supported_materials": ["sapphire", "ruby", "emerald", "diamond"],
+      "supported_styles": ["solitaire", "aurora", "tennis"],
+      "supported_parameters": ["gemstone_shape", "gemstone_size_mm", "diamond_color"],
+      "restrictions": ["Inventory quantity and cut must be available"]
+    }
+  ]
+}

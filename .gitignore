@@ -1,0 +1,65 @@
+# Dependencies
+node_modules/
+.pnp
+.pnp.js
+
+# Environment variables and local secrets
+.env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
+ai-service/.env
+
+# Build and test output
+build/
+dist/
+coverage/
+.next/
+.nuxt/
+
+
+BackEnd\.env
+
+# Runtime files and package-manager logs
+*.log
+/ai-service/logs/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.pid
+*.pid.lock
+
+# Tool caches
+.cache/
+.eslintcache
+.parcel-cache/
+.npm/
+.yarn/cache/
+__pycache__/
+*.py[cod]
+
+# Editor and operating-system files
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local temporary files
+.venv/
+/ai-service/src/data/
+tmp/
+temp/
+*.tmp
+
+# RAG runtime artifacts (caches, local Qdrant data, and generated evaluations)
+ai-service/data/rag/*
+!ai-service/data/rag/evaluations/
+ai-service/data/rag/evaluations/*
+!ai-service/data/rag/evaluations/final_retrieval_generation_gold.json
+!ai-service/data/rag/evaluations/image_retrieval_benchmark_100.json
+!ai-service/data/rag/evaluations/retrieval_method_benchmark_100.json

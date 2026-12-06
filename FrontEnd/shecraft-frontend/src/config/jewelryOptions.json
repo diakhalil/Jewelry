@@ -1,0 +1,30 @@
+{
+  "ring": {
+    "styles": ["Aurora Band", "Celeste Solitaire", "Tennis Horizon"],
+    "diameters_mm": [14, 14.4, 14.8, 15.2, 15.6, 16, 16.45, 16.9, 17.3, 17.7, 18.2, 18.6, 19, 19.4, 19.8, 20.2, 20.6, 21, 21.4, 21.8, 22.2, 22.6],
+    "cuts": ["Round", "Princess", "Oval", "Pear"],
+    "stone_counts": {"Aurora Band": [3], "Celeste Solitaire": [1], "Tennis Horizon": [4, 5, 6, 7, 8]},
+    "stone_selection": {"Aurora Band": "per_stone", "Celeste Solitaire": "single", "Tennis Horizon": "shared"},
+    "gem_options": {"Tennis Horizon": ["Diamond", "Emerald", "Ruby", "Sapphire"]},
+    "color_options": {"Sapphire": ["blue", "Traditional", "Kentucky", "Pink"]},
+    "customization": ["lab-grown stone color", "engraving"]
+  },
+  "necklace": {
+    "lettering_styles": ["Bubble", "Cursive", "Letter Spark"],
+    "styles": ["name", "charm", "birthstone"],
+    "lengths_inches": [14, 16, 18, 20],
+    "cuts_for_birthstones": ["Round", "Princess", "Oval", "Pear"]
+  },
+  "bracelet": {
+    "lettering_styles": ["Bubble", "Cursive", "Letter Spark"],
+    "styles": ["name", "charm", "birthstone"],
+    "lengths_inches": [6, 6.5, 7, 7.5],
+    "cuts_for_birthstones": ["Round", "Princess", "Oval", "Pear"]
+  },
+  "earrings": {
+    "styles": ["charm", "birthstone"],
+    "charm_shapes": ["Hoop Round", "Hoop Square", "Dangling"],
+    "birthstone_backings": ["Screw Back", "Clasp Back"],
+    "cuts_for_birthstones": ["Round", "Princess", "Oval", "Pear"]
+  }
+}

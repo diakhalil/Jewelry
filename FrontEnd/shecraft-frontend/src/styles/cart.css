@@ -1,0 +1,123 @@
+/* ---------- COLOR PALETTE ---------- */
+/* ---------- PAGE LAYOUT ---------- */
+.cart-page,
+.designer-page {
+  min-height: 100vh;
+  padding: 60px 40px;
+  background: var(--sc-bg);
+  font-family: var(--sc-font-body);
+}
+
+.cart-title {
+  font-family: var(--sc-font-display);
+  font-size: 2.6rem;
+  text-align: center;
+  color: var(--sc-text-main);
+  margin-bottom: 12px;
+}
+
+.designer-sub {
+  text-align: center;
+  color: var(--sc-text-muted);
+  font-size: 1.1rem;
+  margin-bottom: 40px;
+}
+
+/* ---------- ORDER LIST ---------- */
+.cart-items {
+  max-width: 900px;
+  margin: 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 28px;
+}
+
+/* ---------- ORDER CARD ---------- */
+.cart-card {
+  padding: 26px 30px;
+  background: var(--sc-bg);
+  border-radius: 18px;
+  border: 1px solid var(--sc-border);
+  box-shadow: 0 10px 28px rgba(180, 123, 255, 0.22);
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+}
+
+.cart-card:hover {
+  transform: translateY(-4px);
+  box-shadow: 0 14px 34px rgba(180, 123, 255, 0.28);
+}
+
+.cart-info h3 {
+  margin: 0;
+  font-size: 1.55rem;
+  color: var(--sc-text-main);
+}
+
+.cart-info p {
+  margin: 10px 0 0;
+  font-size: 1.1rem;
+  color: var(--sc-text-muted);
+}
+
+/* ---------- STATUS TAGS (FIXED) ---------- */
+.status {
+  padding: 5px 14px;
+  border-radius: 10px;
+  font-size: 0.85rem;
+  color: var(--sc-bg);
+  margin-left: 8px;
+  display: inline-block;
+}
+
+.status.pending {
+  background: var(--sc-warning-surface);
+  color: var(--sc-warning);
+}
+
+.status.in-progress {
+  background: var(--sc-bg-soft);
+  color: var(--sc-purple-dark);
+}
+
+.status.completed {
+  background: var(--sc-success-surface);
+  color: var(--sc-success);
+}
+
+/* ---------- COMPLETE ORDER BUTTON ---------- */
+:is(.cart-page, .designer-page) .complete-btn {
+  margin-top: 16px;
+  padding: 12px 22px;
+  border: none;
+  border-radius: 10px;
+  background: var(--sc-purple);
+  color: var(--sc-bg);
+  font-size: 1rem;
+  cursor: pointer;
+  letter-spacing: 0.5px;
+  transition: background 0.2s ease, transform 0.2s ease;
+}
+
+:is(.cart-page, .designer-page) .complete-btn:hover:not(:disabled) {
+  background: var(--sc-purple-dark);
+  transform: translateY(-2px);
+}
+
+:is(.cart-page, .designer-page) .complete-btn:disabled {
+  background: var(--sc-border-neutral);
+  color: var(--sc-text-subtle);
+  cursor: not-allowed;
+}
+
+/* ---------- NOT LOGGED IN MESSAGE ---------- */
+.cart-not-logged {
+  text-align: center;
+  padding: 140px 20px;
+  font-size: 1.5rem;
+  color: var(--sc-text-main);
+}
+
+/* ---------- NO IMAGE MODE (SIMPLIFY CARD) ---------- */
+.no-image {
+  padding-left: 30px;
+}

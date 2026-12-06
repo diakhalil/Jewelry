@@ -1,0 +1,133 @@
+
+/* ================== Container ================== */
+.final-step {
+  max-width: 900px;
+  margin: 40px auto;
+  padding: 30px;
+  background-color: var(--sc-bg);
+  border-radius: 12px;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.1);
+  font-family: var(--sc-font-body);
+  color: var(--sc-text-deep);
+}
+
+/* ================== Headings ================== */
+.final-step h2 {
+  text-align: center;
+  margin-bottom: 25px;
+  font-size: 28px;
+  color: var(--sc-text-deep);
+}
+
+.final-step h3 {
+  margin-top: 20px;
+  margin-bottom: 12px;
+  font-size: 20px;
+  color: var(--sc-text-subtle);
+  border-bottom: 2px solid var(--sc-border);
+  padding-bottom: 6px;
+}
+
+/* ================== Customer Info ================== */
+.final-step p {
+  margin: 6px 0;
+  font-size: 16px;
+}
+
+/* ================== Cart Items ================== */
+.final-step ul {
+  list-style-type: none;
+  padding-left: 0;
+}
+
+.final-step ul li {
+  padding: 10px 12px;
+  margin-bottom: 8px;
+  background-color: var(--sc-bg-inset);
+  border-radius: 8px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  font-size: 15px;
+}
+
+/* ================== Designer Select ================== */
+.final-step select {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--sc-border-neutral);
+  font-size: 16px;
+  margin-bottom: 15px;
+  transition: all 0.2s ease;
+}
+
+.final-step select:focus {
+  border-color: var(--sc-purple);
+  outline: none;
+}
+
+/* ================== Pickup Option ================== */
+.final-step label {
+  display: flex;
+  align-items: center;
+  font-size: 16px;
+  margin-bottom: 20px;
+}
+
+.final-step input[type="checkbox"] {
+  margin-right: 10px;
+  width: 18px;
+  height: 18px;
+}
+
+/* ================== Orders List ================== */
+.final-step ul.orders li {
+  background-color: var(--sc-bg-soft);
+  padding: 12px 15px;
+  margin-bottom: 10px;
+  border-radius: 8px;
+  font-weight: 500;
+}
+
+/* ================== Button ================== */
+.final-step .complete-btn {
+  width: 100%;
+  padding: 14px 0;
+  font-size: 18px;
+  font-weight: bold;
+  color: var(--sc-bg);
+  background-color: var(--sc-purple);
+  border: none;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: all 0.3s ease;
+}
+
+.final-step .complete-btn:hover {
+  background-color: var(--sc-purple-dark);
+  transform: translateY(-2px);
+}
+
+/* ================== Responsive ================== */
+@media (max-width: 600px) {
+  .final-step {
+    padding: 20px;
+  }
+
+  .final-step h2 {
+    font-size: 24px;
+  }
+
+  .final-step h3 {
+    font-size: 18px;
+  }
+
+  .final-step ul li {
+    font-size: 14px;
+  }
+
+  .final-step .complete-btn {
+    font-size: 16px;
+  }
+}

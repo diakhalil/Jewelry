@@ -1,0 +1,14 @@
+body {
+  margin: 0;
+  font-family: var(--sc-font-body);
+  color: var(--sc-text-deep);
+  background: var(--sc-bg);
+  accent-color: var(--sc-purple);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+code {
+  font-family: source-code-pro, Menlo, Monaco, Consolas, 'Courier New',
+    monospace;
+}

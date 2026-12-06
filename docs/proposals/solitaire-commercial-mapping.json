@@ -1,0 +1,43 @@
+{
+  "status": "PROPOSED_ONLY_NOT_APPROVED",
+  "runtime_consumed": false,
+  "evidence": {
+    "catalog": "Database Agent selection, independently checked through typed catalog and inventory interfaces",
+    "renderer": "BackEnd/data/component_manifest.json and existing appearance mapper",
+    "pricing": "Existing POST /api/accessory-instance/preview; verified with these identifiers and an explicit gemstone quantity",
+    "revalidation_required": "Re-read stock and pricing before any future approval; this proposal contains no saved prices or stock quantities"
+  },
+  "proposed_mappings": [
+    {
+      "role": "metal",
+      "catalog_identifier": "MT04",
+      "observed_catalog_attributes": {"metal": "silver"},
+      "renderer_selection": {"metal": "silver"},
+      "renderer_component_roles": ["SC-BAND-RING-01", "SC-SETTING-PRONG-01"],
+      "pricing_input": {"materialID": "MT04"},
+      "review_required": "Approve one selected material shared by band and setting, priced once"
+    },
+    {
+      "role": "gemstone",
+      "catalog_identifier": "S013",
+      "observed_catalog_attributes": {"gem": "Sapphire", "color": "blue", "cut": "round", "purity": "real gem"},
+      "renderer_selection": {"gem": "sapphire", "gemstone_shape": "round"},
+      "renderer_component_roles": ["SC-GEM-ROUND-01"],
+      "pricing_input": {"stoneID": "S013", "quantity_source": "explicitly confirmed design.stone_count"},
+      "review_required": "Approve label correspondence and physical compatibility; catalog metadata does not establish a 5.3 mm gemstone diameter"
+    },
+    {
+      "role": "style",
+      "catalog_identifier": null,
+      "renderer_selection": {"kind": "ring", "style": "solitaire"},
+      "pricing_input": {"type": "ring", "product": {"style": "celeste"}},
+      "review_required": "Confirm that the existing Celeste pricing policy applies to this rendered solitaire; the manifest does not currently approve this association"
+    }
+  ],
+  "activation_requirements": [
+    "Owner approval of each proposed association",
+    "Trusted application configuration and explicit field provenance",
+    "Confirmed native component identifiers and quantities in current-design validation inputs",
+    "Actual complete Validation Agent approval before commercial approval or gated generation"
+  ]
+}

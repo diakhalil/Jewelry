@@ -1,0 +1,194 @@
+/* ---------- COLOR PALETTE ---------- */
+/* ---------- PAGE STRUCTURE ---------- */
+
+.page-container {
+  display: flex;
+  flex-direction: column;
+  min-height: 100vh;
+  background-color: var(--sc-bg);
+}
+
+.main-content {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.welcome-page {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  font-family: var(--sc-font-body);
+  color: var(--sc-text-main);
+}
+
+/* HEADINGS USE A LUXURY SERIF */
+.welcome-page h1,
+.welcome-page h2,
+.welcome-page h3 {
+  font-family: var(--sc-font-display);
+  color: var(--sc-text-main);
+}
+
+
+/* ---------- HERO SECTION ---------- */
+
+.hero {
+  min-height: clamp(20rem, 58vh, 38rem);
+  background-position: center;
+  background-size: cover;
+  background-repeat: no-repeat;
+  display: flex;
+  align-items: center;
+  padding-inline: var(--sc-gutter);
+  position: relative;
+}
+
+.hero::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    to right,
+    color-mix(in srgb, var(--sc-bg-soft) 90%, transparent),
+    color-mix(in srgb, var(--sc-bg-blush) 30%, transparent)
+  );
+}
+
+.hero-overlay {
+  position: relative;
+  z-index: 2;
+  max-width: 450px;
+}
+
+.hero-title {
+  font-size: clamp(2.5rem, 5vw, 4rem);
+  letter-spacing: 0.1em;
+  margin-bottom: 6px;
+  color: var(--sc-purple-ink) !important;   /* deep elegant violet */
+}
+
+
+
+.hero-subtitle {
+  font-size: 1.05rem;
+  text-transform: uppercase;
+  letter-spacing: 0.15em;
+  color:  var(--sc-purple-ink) !important
+  
+}
+
+
+/* ---------- COLLECTIONS SECTION ---------- */
+
+.collections-section {
+  box-sizing: border-box;
+  width: min(100%, 80rem);
+  margin-inline: auto;
+  padding: clamp(2rem, 5vw, 4rem) var(--sc-gutter);
+  background-color: var(--sc-bg);
+}
+
+.collections-section .section-title {
+  font-size: 2.2rem;
+  margin-bottom: 6px;
+}
+
+.collections-section .section-subtitle {
+  font-size: 1rem;
+  color: var(--sc-text-muted);
+  margin-bottom: 40px;
+}
+
+/* HORIZONTAL ROWS */
+.collection-row {
+  display: flex;
+  align-items: center;
+  gap: clamp(1rem, 4vw, 2.75rem);
+  margin-bottom: clamp(1.5rem, 4vw, 3.5rem);
+}
+
+.collection-row.reverse {
+  flex-direction: row-reverse;
+}
+
+/* IMAGE */
+.collection-image-wrapper {
+  flex: 1;
+  width: 100%;
+  min-width: 0;
+  border-radius: var(--sc-radius-card);
+  box-shadow: var(--sc-shadow-card);
+  overflow: hidden;
+  cursor: pointer;
+
+  background-color: var(--sc-bg-soft);
+  transition: transform 0.25s ease, box-shadow 0.25s ease;
+}
+
+.collection-image-wrapper:hover {
+  transform: scale(1.015);
+  box-shadow: var(--sc-shadow);
+}
+
+.collection-image {
+  display: block;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  object-fit: cover;
+}
+
+/* TEXT */
+.collection-info {
+  flex: 1;
+  padding: 10px;
+}
+
+.collection-name {
+  font-size: 2rem;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  margin-bottom: 8px;
+}
+
+.collection-text {
+  color: var(--sc-text-muted);
+  max-width: 420px;
+  line-height: 1.7;
+  margin-bottom: 18px;
+}
+
+/* CTA BUTTON */
+.collection-cta {
+  padding-inline: var(--sc-space-5);
+  background-color: var(--sc-accent);
+  color: var(--sc-purple-dark);
+}
+
+.collection-cta:hover:not(:disabled) {
+  background-color: var(--sc-bg-soft);
+}
+
+
+
+/* ---------- RESPONSIVE ---------- */
+
+@media (max-width: 900px) {
+  .collection-row,
+  .collection-row.reverse {
+    flex-direction: column;
+  }
+
+  .hero {
+    justify-content: center;
+    text-align: center;
+  }
+
+  .collection-row {
+    align-items: stretch;
+  }
+
+  .collection-info {
+    padding: 0;
+  }
+}
